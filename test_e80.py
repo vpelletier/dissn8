@@ -6,14 +6,19 @@ from struct import pack
 import unittest
 
 from boot_probe import load
-from e80_bootloader import boot, enumerate_loader
+from e80_bootloader import boot, enumerate_loader, flash_probe, program_packet
 from sn8.simsn8 import EndpointNAK, EndpointStall
-from sn8.simsn8e80 import SN8F22E80B, BootloaderHost, UnsupportedHardware
+from sn8.simsn8e80 import (
+    SN8F22E80B, BootloaderHost, UnsupportedHardware, FlashPolicyError,
+)
 from test_boot_probe import image
 
 
-def cpu_for(flash=None):
-    return SN8F22E80B(BytesIO(pack('<16384H', *(image() if flash is None else flash))))
+def cpu_for(flash=None, *, emulate_flash=False):
+    return SN8F22E80B(
+        BytesIO(pack('<16384H', *(image() if flash is None else flash))),
+        emulate_flash=emulate_flash,
+    )
 
 
 class E80BTest(unittest.TestCase):
@@ -237,6 +242,152 @@ class EP0Test(unittest.TestCase):
             host.controlRead(0x80, 6, 0x0100, 0, 18)
 
 
+class FlashModelTest(unittest.TestCase):
+    def setUp(self):
+        self.cpu = cpu_for([0xffff] * 0x4000, emulate_flash=True)
+        self.cpu.Y, self.cpu.Z = 2, 0
+
+    def source(self, words, address=0x120, requested=None):
+        cpu = self.cpu
+        cpu.H = (((len(words) if requested is None else requested) - 1) << 3) | (address >> 8)
+        cpu.L = address & 0xff
+        for index, word in enumerate(words):
+            cpu.write(address + index * 2, word & 0xff)
+            cpu.write(address + index * 2 + 1, word >> 8)
+
+    def test_clear_is_no_operation(self):
+        original = self.cpu.flash.copy()
+        self.cpu.PECMD = 0
+        self.assertEqual(self.cpu.flash, original)
+        self.assertEqual(self.cpu.flash_operations, [])
+
+    def test_erase_exactly_one_256_word_page(self):
+        cpu = self.cpu
+        cpu.flash[:] = [0] * 0x4000
+        cpu.PECMD = 0xc3
+        self.assertEqual(cpu.flash[:0x200], [0] * 0x200)
+        self.assertEqual(cpu.flash[0x200:0x300], [0xffff] * 256)
+        self.assertEqual(cpu.flash[0x300:], [0] * 0x3d00)
+        operation, = cpu.flash_operations
+        self.assertEqual((operation.address, operation.word_count), (0x200, 256))
+
+    def test_erase_alignment_is_explicitly_required(self):
+        cpu = self.cpu
+        original = cpu.flash.copy()
+        cpu.Z = 1
+        with self.assertRaisesRegex(UnsupportedHardware, 'aligned'):
+            cpu.PECMD = 0xc3
+        self.assertEqual(cpu.flash, original)
+        self.assertEqual(cpu.flash_operations, [])
+
+    def test_little_endian_program_and_high_ram_bank(self):
+        words = [0x1234, 0xabcd, 0x0000, 0xff00]
+        self.source(words, address=0x320)
+        self.cpu.PECMD = 0x5a
+        self.assertEqual(self.cpu.flash[0x200:0x204], words)
+        self.assertEqual(self.cpu.flash[0x204], 0xffff)
+        operation, = self.cpu.flash_operations
+        self.assertEqual(operation.source, 0x320)
+        self.assertEqual(operation.word_count, 4)
+
+    def test_maximum_32_word_program(self):
+        words = list(range(32))
+        self.source(words)
+        self.cpu.PECMD = 0x5a
+        self.assertEqual(self.cpu.flash[0x200:0x220], words)
+        self.assertEqual(self.cpu.flash[0x220], 0xffff)
+
+    def test_program_stops_at_page_boundary_without_reading_extra_source(self):
+        self.cpu.Z = 0x1e
+        # Only two words are initialized: the rest MUST NOT be read.
+        self.source([0x1122, 0x3344], requested=32)
+        self.cpu.PECMD = 0x5a
+        self.assertEqual(self.cpu.flash[0x21d:0x221], [0xffff, 0x1122, 0x3344, 0xffff])
+        operation, = self.cpu.flash_operations
+        self.assertEqual(operation.word_count, 2)
+        self.assertEqual(operation.requested_word_count, 32)
+
+    def test_program_can_clear_additional_bits(self):
+        self.cpu.flash[0x200] = 0xf0ff
+        self.source([0x00f0])
+        self.cpu.PECMD = 0x5a
+        self.assertEqual(self.cpu.flash[0x200], 0x00f0)
+
+    def test_zero_to_one_guard_validates_whole_payload_before_mutation(self):
+        self.cpu.flash[0x200:0x202] = [0xffff, 0]
+        original = self.cpu.flash.copy()
+        self.source([0x1234, 0xffff])
+        with self.assertRaisesRegex(FlashPolicyError, 'erase first'):
+            self.cpu.PECMD = 0x5a
+        self.assertEqual(self.cpu.flash, original)
+        self.assertEqual(self.cpu.flash_operations, [])
+
+    def test_policy_blocks_both_bootloader_pages(self):
+        cpu = self.cpu
+        self.source([0])
+        for address in (0, 0x80, 0xff, 0x3f00, 0x3fff):
+            for command in (0x5a, 0xc3):
+                with self.subTest(address=address, command=command):
+                    cpu.Y, cpu.Z = address >> 8, address & 0xff
+                    with self.assertRaises(FlashPolicyError):
+                        cpu.PECMD = command
+        self.assertEqual(cpu.flash, [0xffff] * 0x4000)
+        self.assertEqual(cpu.flash_operations, [])
+
+    def test_unmapped_flash_address_never_aliases_bottom_page(self):
+        cpu = self.cpu
+        self.source([0])
+        cpu.Y = 0x40
+        with self.assertRaisesRegex(UnsupportedHardware, 'outside physical ROM'):
+            cpu.PECMD = 0x5a
+        self.assertEqual(cpu.flash[0], 0xffff)
+
+    def test_unknown_commands_still_fail_with_flash_enabled(self):
+        cpu = self.cpu
+        for command in (0xa5, 0x3c, 0xff):
+            with self.subTest(command=command):
+                with self.assertRaisesRegex(UnsupportedHardware, 'Undocumented'):
+                    cpu.PECMD = command
+        self.assertEqual(cpu.flash, [0xffff] * 0x4000)
+
+    def test_uninitialized_source_does_not_partially_program(self):
+        cpu = self.cpu
+        self.source([0x1234], requested=2)
+        with self.assertRaisesRegex(ValueError, 'Uninitialized'):
+            cpu.PECMD = 0x5a
+        self.assertEqual(cpu.flash, [0xffff] * 0x4000)
+        self.assertEqual(cpu.flash_operations, [])
+
+    def test_non_general_ram_source_is_rejected_atomically(self):
+        cpu = self.cpu
+        for source in (0x7f, 0x80, 0x47f, 0x480, 0x500):
+            with self.subTest(source=source):
+                cpu.H, cpu.L = source >> 8, source & 0xff
+                # Initialize the valid leading byte to get to the boundary.
+                if source in (0x7f, 0x47f):
+                    cpu.write(source, 0)
+                with self.assertRaises(UnsupportedHardware):
+                    cpu.PECMD = 0x5a
+        self.assertEqual(cpu.flash, [0xffff] * 0x4000)
+
+    def test_last_application_word_truncates_before_bootloader(self):
+        cpu = self.cpu
+        cpu.Y, cpu.Z = 0x3e, 0xff
+        self.source([0x1357], requested=32)
+        cpu.PECMD = 0x5a
+        self.assertEqual(cpu.flash[0x3eff], 0x1357)
+        self.assertEqual(cpu.flash[0x3f00:], [0xffff] * 256)
+
+    def test_report_builder_validates_payload(self):
+        for words in ([], [0] * 29, [-1], [0x10000]):
+            with self.subTest(words=words):
+                with self.assertRaises(ValueError):
+                    program_packet(0x200, words)
+        packet = program_packet(0x234, [0x1234, 0xabcd])
+        self.assertEqual(len(packet), 64)
+        self.assertEqual(packet[:12], bytes.fromhex('07010802340000003412cdab'))
+
+
 DUMP = os.environ.get('SN8_E80B_DUMP')
 
 
@@ -245,10 +396,10 @@ class J90SIntegrationTest(unittest.TestCase):
     def setUp(self):
         self.flash = load(Path(DUMP))
 
-    def loader(self):
+    def loader(self, *, emulate_flash=False):
         flash = self.flash.copy()
         flash[0x100] &= 0xff00
-        cpu, _ = boot(flash, 0x26)
+        cpu, _ = boot(flash, 0x26, emulate_flash=emulate_flash)
         host = BootloaderHost(cpu)
         host.reset()
         return cpu, host
@@ -294,6 +445,54 @@ class J90SIntegrationTest(unittest.TestCase):
         # Do not make this pass by inventing ROM mirroring or zero-filled ROM.
         with self.assertRaisesRegex(UnsupportedHardware, 'outside physical ROM'):
             host.controlRead(0xa1, 1, 0x0307, 0, 64)
+        self.assertEqual(cpu.pc, 0x3f7b)
+        self.assertEqual((cpu.Y << 8) | cpu.Z, 0x4023)
+        self.assertEqual(cpu.ram[0x11:0x13], [0, 0])
+
+    def test_real_loader_full_page_erase_program_after_enumeration(self):
+        cpu, _, _, _ = enumerate_loader(self.flash, emulate_flash=True)
+        original = cpu.flash.copy()
+        operations = flash_probe(cpu)
+        self.assertEqual(len(operations), 17)
+        self.assertEqual(operations[0].command, 0xc3)
+        programs = operations[1:]
+        self.assertTrue(all(op.command == 0x5a for op in programs))
+        self.assertEqual(sum(op.word_count for op in programs), 256)
+        self.assertTrue(all(1 <= op.word_count <= 28 for op in programs))
+        self.assertTrue(all((op.address & 31) + op.word_count <= 32 for op in programs))
+        self.assertEqual(cpu.flash[:0x2200], original[:0x2200])
+        self.assertEqual(cpu.flash[0x2300:], original[0x2300:])
+
+    def test_firmware_rejects_bootloader_destinations_before_flash_command(self):
+        cpu, host = self.loader(emulate_flash=True)
+        original = cpu.flash.copy()
+        for address in (0x0000, 0x0080, 0x3f00, 0x3ff0):
+            host.controlWrite(0x21, 9, 0x0307, 0,
+                              program_packet(address, [0], erase=True))
+        self.assertEqual(cpu.flash, original)
+        self.assertEqual(cpu.flash_operations, [])
+
+    def test_erase_bit_is_ignored_when_not_at_page_start(self):
+        cpu, host = self.loader(emulate_flash=True)
+        cpu.flash[0x2210] = 0xffff
+        original = cpu.flash.copy()
+        host.controlWrite(0x21, 9, 0x0307, 0,
+                          program_packet(0x2210, [0x1234], erase=True))
+        self.assertEqual(cpu.flash[0x2210], 0x1234)
+        original[0x2210] = 0x1234
+        self.assertEqual(cpu.flash, original)
+        self.assertEqual([op.command for op in cpu.flash_operations], [0x5a])
+
+    def test_real_loader_program_boundary_truncation(self):
+        cpu, host = self.loader(emulate_flash=True)
+        cpu.flash[0x221c:0x2220] = [0xffff] * 4
+        original = cpu.flash.copy()
+        host.controlWrite(0x21, 9, 0x0307, 0,
+                          program_packet(0x221c, list(range(28))))
+        original[0x221c:0x2220] = list(range(4))
+        self.assertEqual(cpu.flash, original)
+        operation, = cpu.flash_operations
+        self.assertEqual((operation.word_count, operation.requested_word_count), (4, 28))
 
 
 if __name__ == '__main__':

@@ -1,17 +1,32 @@
 """Experimental SN8F22E80B bootloader target using the shared SN8 CPU engine.
 
 Reference: SONiX SN8F22E80B family manual v1.9, sections 2, 11, 13, 14.
-Only normal-mode CPU execution and transaction-level USB EP0 are supported.
-No clock-accurate timing, watchdog expiry, IRQ dispatch or flash writes.
+Normal-mode CPU execution, USB EP0 and opt-in in-memory flash are supported.
+No clock-accurate timing, watchdog expiry or IRQ dispatch.
 Unsupported registers/peripherals/operations fail, rather than act as RAM.
 """
+from dataclasses import dataclass
 from struct import pack, unpack
+from typing import Optional
 
 from .simsn8 import SN8, ByteProperty, BitProperty, EndpointNAK, EndpointStall
 
 
 class UnsupportedHardware(NotImplementedError):
     """Execution reached hardware outside the audited bootloader subset."""
+
+
+class FlashPolicyError(UnsupportedHardware):
+    """Conservative simulator guardrail; NOT evidence of hardware protection."""
+
+
+@dataclass(frozen=True)
+class FlashOperation:
+    command: int
+    address: int
+    word_count: int
+    requested_word_count: int
+    source: Optional[int] = None
 
 
 REGISTERS = {
@@ -110,11 +125,13 @@ class EP0:
 
 class SN8F22E80B(SN8):
     """Bootloader-focused family target, not an exact package identification."""
-    def __init__(self, flash_file):
+    def __init__(self, flash_file, *, emulate_flash=False):
         data = flash_file.read()
         if len(data) != 0x8000:
             raise ValueError('E80B requires a raw 32768-byte flash image')
         self.flash = list(unpack('<16384H', data))
+        self.emulate_flash = emulate_flash
+        self.flash_operations = []
         self.ram = [None] * 0x600
         self.usb = EP0(self)
         self._initInstructions()
@@ -193,7 +210,8 @@ class SN8F22E80B(SN8):
             self.write(self._indirect(address), value)
             return
         if address == REGISTERS['PECMD']:
-            raise UnsupportedHardware('Flash command %#x is not implemented; flash unchanged' % value)
+            self._flashCommand(value)
+            return
         if address in (REGISTERS['UFRMNO_L'], REGISTERS['UFRMNO_H'], REGISTERS['UPID']):
             raise UnsupportedHardware('USB frame/pin state is not implemented')
         if address == REGISTERS['OSCM'] and value:
@@ -214,6 +232,52 @@ class SN8F22E80B(SN8):
                  0xcf: 0x3f, 0xd0: 0x3f, 0xd1: 0x3f, 0xd5: 0xf8,
                  0xd6: 0x7f}
         self.ram[address] = value & masks.get(address, 0xff)
+
+    def _flashCommand(self, command):
+        """Apply one documented command atomically to this instance's flash.
+
+        Timing, power loss and code-option protection are not modeled. First/
+        last erase pages are deliberately blocked by SIMULATOR policy, not
+        modeled as a verified hardware restriction.
+        """
+        if not self.emulate_flash:
+            raise UnsupportedHardware(
+                'Flash command %#x blocked; opt-in in-memory flash is disabled' % command)
+        if command == 0:
+            return  # Documented PECMD clear; no operation to log.
+        if command not in (0x5a, 0xc3):
+            raise UnsupportedHardware('Undocumented flash command %#x' % command)
+        address = (self.Y << 8) | self.Z
+        if address >= 0x4000:
+            raise UnsupportedHardware('Flash address outside physical ROM: %#x' % address)
+        if address < 0x100 or address >= 0x3f00:
+            raise FlashPolicyError('Simulator policy reserves first/last flash pages')
+        if command == 0xc3:
+            if address & 0xff:
+                raise UnsupportedHardware('Erase requires an aligned 256-word page')
+            words = [0xffff] * 256
+            operation = FlashOperation(command, address, 256, 256)
+        else:
+            requested = (self.H >> 3) + 1
+            # Manual 13.3: hardware stops at the 32-word program-page boundary.
+            count = min(requested, 32 - (address & 31))
+            source = ((self.H & 7) << 8) | self.L
+            payload = []
+            for offset in range(count * 2):
+                current = source + offset
+                if not (0 <= current < 0x80 or 0x100 <= current < 0x480):
+                    raise UnsupportedHardware('ISP source outside general RAM: %#x' % current)
+                payload.append(self.read(current))
+            words = [payload[i] | (payload[i + 1] << 8)
+                     for i in range(0, len(payload), 2)]
+            # Conservative guard: do not fabricate the result of programming
+            # zero bits back to one without erasing. Validate ALL words first.
+            if any((old & new) != new for old, new in
+                   zip(self.flash[address:address + count], words)):
+                raise FlashPolicyError('Program would set erased-zero bits to one; erase first')
+            operation = FlashOperation(command, address, count, requested, source)
+        self.flash[address:address + len(words)] = words
+        self.flash_operations.append(operation)
 
     def tic(self):
         self.cycle_count += 1
