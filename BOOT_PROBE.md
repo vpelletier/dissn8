@@ -58,3 +58,8 @@ The probe does not require this exact hash.
 Next useful step: an actual E80B target in the existing simulator, initially
 limited to bootloader USB enumeration, with unsupported hardware behavior
 failing explicitly.
+
+**Update:** that next milestone is now available as `e80_bootloader.py` using
+`sn8/simsn8e80.py`. See [E80B.md](E80B.md) for its supported subset, test commands
+and important limitations. The small probe above remains as an independent
+reset-path cross-check.

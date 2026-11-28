@@ -1,0 +1,364 @@
+"""Experimental SN8F22E80B bootloader target using the shared SN8 CPU engine.
+
+Reference: SONiX SN8F22E80B family manual v1.9, sections 2, 11, 13, 14.
+Only normal-mode CPU execution and transaction-level USB EP0 are supported.
+No clock-accurate timing, watchdog expiry, IRQ dispatch or flash writes.
+Unsupported registers/peripherals/operations fail, rather than act as RAM.
+"""
+from struct import pack, unpack
+
+from .simsn8 import SN8, ByteProperty, BitProperty, EndpointNAK, EndpointStall
+
+
+class UnsupportedHardware(NotImplementedError):
+    """Execution reached hardware outside the audited bootloader subset."""
+
+
+REGISTERS = {
+    'L': 0x80, 'H': 0x81, 'R': 0x82, 'Z': 0x83, 'Y': 0x84, 'X': 0x85,
+    'PFLAG': 0x86, 'RBANK': 0x87,
+    '@HL': 0x90, '@YZ': 0x91,
+    'UPLL': 0x92, 'PCL': 0x93, 'PCH': 0x94, 'OSCM': 0x95, 'WDTR': 0x96,
+    'INTRQ0': 0x97, 'INTRQ1': 0x98, 'INTEN0': 0x99, 'INTEN1': 0x9a,
+    'PECMD': 0xaf, 'UDA': 0xcc, 'USTATUS': 0xcd, 'USTATUS1': 0xce,
+    'USB_INT_EN': 0xcf, 'EP_ACK': 0xd0, 'EP_NAK': 0xd1,
+    'UCFG': 0xd2, 'UEPDIR': 0xd3, 'UEPISO': 0xd4,
+    'UPID': 0xe3, 'UFRMNO_L': 0xe4, 'UFRMNO_H': 0xe5,
+    'UFRECTL': 0xe6, 'UTOGGLE': 0xe8, 'STKP': 0xef,
+}
+for _index in range(8):
+    REGISTERS['W%i' % _index] = 0x88 + _index
+    REGISTERS['STK%iL' % _index] = 0xfe - 2 * _index
+    REGISTERS['STK%iH' % _index] = 0xff - 2 * _index
+for _index in range(7):
+    REGISTERS['UE%iR' % _index] = 0xd5 + 2 * _index
+    REGISTERS['UE%iR_C' % _index] = 0xd6 + 2 * _index
+for _index in range(2, 7):
+    REGISTERS['EP%iFIFO_ADDR' % _index] = 0xe7 + _index
+
+BITS = {
+    'FZ': (0x86, 0), 'FDC': (0x86, 1), 'FC': (0x86, 2),
+    'FGIE': (0xef, 7), 'FUDE': (0xcc, 7),
+    'FUSBIRQ': (0x97, 4), 'FEP0OUT': (0xcd, 0),
+    'FEP0IN': (0xcd, 1), 'FEP0SETUP': (0xcd, 2),
+}
+
+
+class EP0:
+    """Host-injected USB transactions; data is read/written by actual firmware."""
+    max_packet_size = 64
+
+    def __init__(self, cpu):
+        self.cpu = cpu
+
+    def _enabled(self, endpoint=True):
+        cpu = self.cpu
+        if not cpu.FUDE or (endpoint and not cpu.UE0R & 0x80) or cpu.UCFG & 0x31 != 0x31:
+            raise RuntimeError('USB EP0/PHY/pull-up/RAM is not enabled')
+
+    def _event(self, register, mask, enable):
+        cpu = self.cpu
+        cpu.ram[register] |= mask
+        if cpu.USB_INT_EN & enable:
+            cpu.ram[REGISTERS['INTRQ0']] |= 0x10
+
+    def bus_reset(self):
+        self._enabled(endpoint=False)
+        self._event(REGISTERS['USTATUS1'], 0x02, 0x04)
+
+    def sendSETUP(self, request_type, request, value, index, length):
+        self._enabled()
+        cpu = self.cpu
+        if cpu.FEP0SETUP:
+            raise EndpointNAK
+        # Fresh SETUP terminates the old control transfer and clears EP0 STALL.
+        cpu.ram[0x500:0x508] = pack('<BBHHH', request_type, request, value, index, length)
+        cpu.ram[REGISTERS['UE0R']] &= 0x80
+        self._event(REGISTERS['USTATUS'], 0x04, 0x01)
+
+    def _check(self, endpoint, direction):
+        if endpoint != 0:
+            raise UnsupportedHardware('Only USB EP0 transactions are modeled')
+        self._enabled()
+        cpu = self.cpu
+        if cpu.UE0R & (0x40 | (0x08 if direction == 'in' else 0x10)):
+            raise EndpointStall
+        if not cpu.UE0R & 0x20 or cpu.FEP0SETUP:
+            raise EndpointNAK
+
+    def recv(self, endpoint):
+        self._check(endpoint, 'in')
+        cpu = self.cpu
+        length = cpu.UE0R_C
+        if length > self.max_packet_size:
+            raise ValueError('EP0 count exceeds its 64-byte FIFO')
+        result = bytes(cpu.read(0x500 + offset) for offset in range(length))
+        cpu.ram[REGISTERS['UE0R']] &= ~0x20
+        self._event(REGISTERS['USTATUS'], 0x02, 0x01)
+        return result
+
+    def send(self, endpoint, data):
+        self._check(endpoint, 'out')
+        if len(data) > self.max_packet_size:
+            raise ValueError('OUT packet exceeds EP0 FIFO')
+        cpu = self.cpu
+        cpu.ram[0x500:0x500 + len(data)] = data
+        cpu.ram[REGISTERS['UE0R_C']] = len(data)
+        cpu.ram[REGISTERS['UE0R']] &= ~0x20
+        self._event(REGISTERS['USTATUS'], 0x01, 0x01)
+
+
+class SN8F22E80B(SN8):
+    """Bootloader-focused family target, not an exact package identification."""
+    def __init__(self, flash_file):
+        data = flash_file.read()
+        if len(data) != 0x8000:
+            raise ValueError('E80B requires a raw 32768-byte flash image')
+        self.flash = list(unpack('<16384H', data))
+        self.ram = [None] * 0x600
+        self.usb = EP0(self)
+        self._initInstructions()
+        # E80B 04xx/05xx are COM/COMM, not the old CPU's PUSH/POP.
+        self._no_operand_instruction_dict.pop(0x0400)
+        self._no_operand_instruction_dict.pop(0x0500)
+        self._instruction_dict[0x0400] = lambda x: self.complement(self.bankify(x), False)
+        self._instruction_dict[0x0500] = lambda x: self.complement(self.bankify(x), True)
+        self.reset()
+
+    def reset(self, source=None):
+        if source is not None:
+            raise UnsupportedHardware('Only explicit cold reset is modeled')
+        self.cycle_count = 0
+        self.run_time = 0
+        self.watchdog_clears = 0
+        self.A = None
+        self.push_buf = (None, None)
+        self._stkp_underflow = False
+        self._stack_depth = 0
+        # Undefined RAM/working-register power-on values remain undefined.
+        self.ram[:] = [None] * len(self.ram)
+        for address in set(REGISTERS.values()):
+            self.ram[address] = 0
+        for address in range(0x80, 0x86):
+            self.ram[address] = None
+        for address in range(0x88, 0x90):
+            self.ram[address] = None
+        self.ram[REGISTERS['UCFG']] = 0x40
+        self.ram[REGISTERS['STKP']] = 7
+        self.pc = 0
+
+    def __repr__(self):
+        return '<SN8F22E80B pc=%04x cycles=%i>' % (self.pc, self.cycle_count)
+
+    def _check_address(self, address):
+        if not (0 <= address < 0x480 or 0x500 <= address < 0x600):
+            raise UnsupportedHardware('Unmapped E80B RAM address %#x' % address)
+        if 0x80 <= address < 0x100 and address not in REGISTERS.values() and address not in (0x90, 0x91):
+            raise UnsupportedHardware('Unmodeled E80B register %#x' % address)
+        if 0x500 <= address < 0x600 and not self.UCFG & 1:
+            raise UnsupportedHardware('USB RAM accessed while disabled')
+
+    def _indirect(self, address):
+        if address == 0x90:
+            target = ((self.H & 7) << 8) | self.L
+        else:
+            target = ((self.Y & 7) << 8) | self.Z
+        if target in (0x90, 0x91):
+            raise UnsupportedHardware('Recursive indirect register access')
+        return target
+
+    def read(self, address):
+        self._check_address(address)
+        if address in (REGISTERS['UFRMNO_L'], REGISTERS['UFRMNO_H'], REGISTERS['UPID']):
+            raise UnsupportedHardware('USB frame/pin state is not implemented')
+        if address in (0x90, 0x91):
+            value = self.read(self._indirect(address))
+        elif address in (REGISTERS['PECMD'], REGISTERS['WDTR']):
+            raise UnsupportedHardware('Read from write-only register %#x' % address)
+        else:
+            value = self.ram[address]
+        if value is None:
+            raise ValueError('Uninitialized E80B RAM %#x at PC %#x' % (address, self.pc))
+        if address in self._read_watcher_dict:
+            self._read_watcher_dict[address](self, address, value)
+        return value
+
+    def write(self, address, value):
+        self._check_address(address)
+        if not 0 <= value <= 255:
+            raise ValueError('Expected byte')
+        if address in self._write_watcher_dict:
+            self._write_watcher_dict[address](self, address, value)
+        if address in (0x90, 0x91):
+            self.write(self._indirect(address), value)
+            return
+        if address == REGISTERS['PECMD']:
+            raise UnsupportedHardware('Flash command %#x is not implemented; flash unchanged' % value)
+        if address in (REGISTERS['UFRMNO_L'], REGISTERS['UFRMNO_H'], REGISTERS['UPID']):
+            raise UnsupportedHardware('USB frame/pin state is not implemented')
+        if address == REGISTERS['OSCM'] and value:
+            raise UnsupportedHardware('Clock/power-mode changes are not implemented')
+        if address == REGISTERS['WDTR']:
+            if value != 0x5a:
+                raise UnsupportedHardware('Unexpected watchdog write')
+            self.watchdog_clears += 1
+            return
+        if address == REGISTERS['UPLL']:
+            # Functional readiness only: no oscillator/PLL startup delay model.
+            value &= 0x67
+            if value & 0x40:
+                value |= 0x10
+            if value & 1 and value & (0x40 if value & 4 else 0x20):
+                value |= 8
+        masks = {0x86: 0xff, 0x87: 7, 0x94: 0x3f, 0xef: 0x87,
+                 0xcf: 0x3f, 0xd0: 0x3f, 0xd1: 0x3f, 0xd5: 0xf8,
+                 0xd6: 0x7f}
+        self.ram[address] = value & masks.get(address, 0xff)
+
+    def tic(self):
+        self.cycle_count += 1
+        # Nominal progress for diagnostics, not a validated chip clock model.
+        self.run_time = self.cycle_count / 16000
+        if self.FGIE and (self.INTRQ0 & self.INTEN0 or self.INTRQ1 & self.INTEN1):
+            raise UnsupportedHardware('E80B interrupt dispatch is not yet implemented')
+
+    def step(self):
+        instruction = self.flash[self.pc]
+        if instruction & 0xff00 in (0x3900, 0x3a00, 0x3b00, 0x3e00):
+            address = self.bankify(instruction & 0xff)
+            inplace = instruction & 0xff00 in (0x3a00, 0x3e00)
+            delta = 1 if instruction & 0xff00 in (0x3900, 0x3a00) else -1
+            self.pc += 1
+            value = (self.read(address) + delta) & 0xff
+            if inplace:
+                self.write(address, value)
+            else:
+                self.A = value
+            # Unlike INCMS/DECMS these instructions neither skip nor set flags.
+            self.tic()
+            return
+        if 0x3800 <= instruction < 0x4000:
+            raise UnsupportedHardware('E80B extended opcode %#04x at PC %#04x' % (instruction, self.pc))
+        if instruction < 0x3000 and instruction not in self._no_operand_instruction_dict and instruction & 0xff00 not in self._instruction_dict:
+            raise UnsupportedHardware('Opcode %#04x at PC %#04x' % (instruction, self.pc))
+        super().step()
+
+    def complement(self, address, inplace):
+        self.pc += 1
+        value = self.read(address) ^ 0xff
+        if inplace:
+            self.write(address, value)
+        else:
+            self.A = value
+        self.FZ = value == 0
+        self.tic()
+
+    def _call(self, address):
+        if self._stack_depth == 8:
+            raise UnsupportedHardware('Hardware return stack overflow')
+        self._stack_depth += 1
+        super()._call(address)
+
+    def ret(self):
+        if not self._stack_depth:
+            raise UnsupportedHardware('Hardware return stack underflow')
+        self._stack_depth -= 1
+        super().ret()
+
+    def movc(self):
+        address = (self.Y << 8) | self.Z
+        if address >= len(self.flash):
+            raise UnsupportedHardware(
+                'MOVC outside physical ROM at %#x (PC %#x); '
+                'out-of-range lookup behavior is not documented' % (address, self.pc))
+        super().movc()
+
+    def getState(self):
+        raise UnsupportedHardware('E80B save states are not implemented')
+
+    def setState(self, state):
+        raise UnsupportedHardware('E80B save states are not implemented')
+
+    def wake(self):
+        raise UnsupportedHardware('E80B sleep/wake is not implemented')
+
+    def interrupt(self):
+        raise UnsupportedHardware('E80B interrupt dispatch is not yet implemented')
+
+    def _reloadCodeOptions(self):
+        raise UnsupportedHardware('E80B code-option clock decoding is not implemented')
+
+
+class BootloaderHost:
+    """Bounded, transaction-level host for a polling bootloader.
+
+    This is not a physical USB driver. idle_pc must name the firmware's main
+    polling-loop entry. Status handshakes and firmware processing are executed
+    between requests; even an ACK is not interpreted as verified flash success.
+    """
+    def __init__(self, cpu, idle_pc=0x26, max_steps=100000):
+        if max_steps <= 0:
+            raise ValueError('max_steps must be positive')
+        self.cpu = cpu
+        self.idle_pc = idle_pc
+        self.max_steps = max_steps
+        self._remaining = max_steps
+
+    def _step(self):
+        if self._remaining <= 0:
+            raise TimeoutError('USB transaction instruction limit at PC %#04x' % self.cpu.pc)
+        self._remaining -= 1
+        self.cpu.step()
+
+    def _transaction(self, method, *args):
+        while True:
+            try:
+                return method(*args)
+            except EndpointNAK:
+                self._step()
+
+    def _finish(self):
+        while self.cpu.pc != self.idle_pc or self.cpu.FUSBIRQ:
+            self._step()
+
+    def reset(self):
+        self._remaining = self.max_steps
+        self.cpu.usb.bus_reset()
+        self._finish()
+
+    def controlRead(self, request_type, request, value, index, length):
+        if not 0 < length <= 0xffff:
+            raise ValueError('Expected a positive USB control read length')
+        self._remaining = self.max_steps
+        self._transaction(self.cpu.usb.sendSETUP,
+                          request_type | 0x80, request, value, index, length)
+        result = bytearray()
+        while len(result) < length:
+            chunk = self._transaction(self.cpu.usb.recv, 0)
+            result.extend(chunk)
+            if len(result) > length:
+                raise ValueError('Firmware returned more than requested')
+            if len(chunk) < 64:
+                break
+        self._transaction(self.cpu.usb.send, 0, b'')
+        self._finish()
+        return bytes(result)
+
+    def controlWrite(self, request_type, request, value, index, data):
+        if len(data) > 0xffff:
+            raise ValueError('USB control write too long')
+        self._remaining = self.max_steps
+        self._transaction(self.cpu.usb.sendSETUP,
+                          request_type & 0x7f, request, value, index, len(data))
+        for start in range(0, len(data), 64):
+            self._transaction(self.cpu.usb.send, 0, data[start:start + 64])
+        status = self._transaction(self.cpu.usb.recv, 0)
+        if status:
+            raise ValueError('Expected empty USB status packet')
+        self._finish()
+
+
+for _name, _address in REGISTERS.items():
+    setattr(SN8F22E80B, _name, ByteProperty(_address))
+for _name, (_address, _bit) in BITS.items():
+    setattr(SN8F22E80B, _name, BitProperty(_address, _bit))
