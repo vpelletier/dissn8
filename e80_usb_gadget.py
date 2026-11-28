@@ -1,0 +1,232 @@
+#!/usr/bin/env python3
+"""Experimental J90S bootloader -> FunctionFS -> dummy_hcd -> SPICE USB.
+
+No physical USB access. Flash changes exist only in process memory.
+Linux owns standard enumeration; class requests execute the dumped loader.
+"""
+import argparse
+import ctypes
+import functools
+import logging
+from pathlib import Path
+import select
+import signal
+from struct import unpack_from
+
+from boot_probe import load
+from e80_bootloader import boot, enumerate_loader
+from sn8.simsn8 import EndpointStall
+from sn8.simsn8e80 import BootloaderHost, UnsupportedHardware
+
+LOG = logging.getLogger('e80-gadget')
+
+
+class LoaderSession:
+    """One private flash instance; transport faults latch until reconnect."""
+
+    def __init__(self, flash, *, emulate_flash=False):
+        # Descriptor discovery uses a separate CPU: Linux subsequently serves
+        # these descriptors, not the firmware's EP0 state machine.
+        _, self.device, self.config, self.report = enumerate_loader(flash)
+        self.flash = flash.copy()
+        self.flash[0x100] &= 0xff00
+        self.emulate_flash = emulate_flash
+        self.cpu = self.host = None
+        self.failed = False
+
+    def enable(self):
+        if self.cpu is not None:
+            self.flash = self.cpu.flash.copy()
+        # Retain flash across reconnects, but always enter the loader. A real
+        # application/restart lifecycle is deliberately NOT emulated here.
+        self.flash[0x100] &= 0xff00
+        self.cpu, _ = boot(self.flash, 0x26, emulate_flash=self.emulate_flash)
+        self.host = BootloaderHost(self.cpu)
+        self.host.reset()
+        self.host.controlWrite(0, 5, 1, 0, b'')
+        self.host.controlWrite(0, 9, self.config[5], 0, b'')
+        self.failed = False
+
+    def request(self, request_type, request, value, index, length, data=b''):
+        # Kernel serves device/config/string descriptors. HID/report descriptors
+        # belong to FunctionFS and are served from actual firmware discovery.
+        if request_type == 0x81 and request == 6 and index == 0:
+            if value == 0x2200:
+                return self.report[:length]
+            if value == 0x2100:
+                return self.config[18:27][:length]
+        if self.failed or self.host is None:
+            raise EndpointStall()
+        if index != 0 or value != 0x0307:
+            raise EndpointStall()
+        if request_type == 0xa1 and request == 1 and 0 < length <= 64:
+            method = lambda: self.host.controlRead(request_type, request, value, index, length)
+        elif request_type == 0x21 and request == 9 and length == len(data) == 64 and data[0] == 7:
+            if data[1] & 7 == 0:
+                # Do not execute application reset or pretend to re-enumerate.
+                LOG.warning('STALL restart: application lifecycle is not implemented')
+                raise EndpointStall()
+            method = lambda: self.host.controlWrite(request_type, request, value, index, data)
+        else:
+            raise EndpointStall()
+        try:
+            return method()
+        except (UnsupportedHardware, TimeoutError, ValueError, IndexError):
+            self.failed = True
+            LOG.exception('Firmware fault; class requests disabled until reconnect')
+            raise EndpointStall() from None
+
+
+def validate_udc(name, root=Path('/sys/class/udc')):
+    """Never select a physical gadget controller or auto-pick an arbitrary UDC."""
+    if '/' in name or not name.startswith('dummy_udc.'):
+        raise ValueError('Only an explicit dummy_udc.* controller is allowed')
+    path = root / name
+    if not path.is_dir():
+        raise ValueError('UDC not found: %s; load dummy_hcd first' % path)
+    driver = (path / 'device/driver').resolve()
+    if driver.name != 'dummy_udc':
+        raise ValueError('UDC is not backed by the dummy_udc driver: %s' % driver)
+
+
+def descriptor_list(raw, functionfs):
+    result = []
+    while raw:
+        if len(raw) < 2 or not 2 <= raw[0] <= len(raw):
+            raise ValueError('Invalid firmware descriptor')
+        size, kind = raw[:2]
+        if kind == 4:
+            cls = functionfs.ch9.USBInterfaceDescriptor
+        elif kind == 5:
+            cls = functionfs.ch9.USBEndpointDescriptorNoAudio
+        elif kind == 0x21:
+            # FunctionFS accepts class-specific descriptors as opaque bytes.
+            class HIDDescriptor(functionfs.USBDescriptorHeader):
+                _pack_ = 1
+                _fields_ = [('body', ctypes.c_uint8 * (size - 2))]
+            cls = HIDDescriptor
+        else:
+            raise ValueError('Unsupported descriptor type %#x' % kind)
+        if ctypes.sizeof(cls) != size:
+            raise ValueError('Unexpected descriptor size')
+        result.append(cls.from_buffer_copy(raw[:size]))
+        raw = raw[size:]
+    return result
+
+
+def make_gadget(session, udc):
+    # Optional dependency: offline tests and --probe need only the emulator.
+    import functionfs
+    import functionfs.ch9
+    import functionfs.gadget
+
+    class LoaderFunction(functionfs.Function):
+        def onEnable(self):
+            super().onEnable()
+            session.enable()
+            LOG.info('Configured; firmware class-request session ready')
+
+        def onDisable(self):
+            session.host = None
+            super().onDisable()
+
+        def onSetup(self, request_type, request, value, index, length):
+            LOG.info('SETUP %02x %02x %04x %04x %i',
+                     request_type, request, value, index, length)
+            try:
+                data = b'' if request_type & 0x80 else self.ep0.read(length)
+                reply = session.request(request_type, request, value, index, length, data)
+                if request_type & 0x80:
+                    self.ep0.write(reply)
+            except EndpointStall:
+                LOG.warning('STALL')
+                self.ep0.halt(request_type)
+
+    descriptors = descriptor_list(session.config[9:], functionfs)
+    high_speed = descriptor_list(session.config[9:], functionfs)
+    for descriptor in high_speed:
+        if descriptor.bDescriptorType == 5 and descriptor.bmAttributes & 3 == 3:
+            # FS interrupt bInterval is milliseconds; HS uses 2**(n-1)
+            # microframes. Round up (the idle endpoint emits no reports).
+            microframes = max(1, descriptor.bInterval * 8)
+            descriptor.bInterval = min(16, (microframes - 1).bit_length() + 1)
+    device = session.device
+    return functionfs.gadget.Gadget(
+        name='sn8-e80-lab',
+        udc=udc,
+        bcdUSB=unpack_from('<H', device, 2)[0],
+        bDeviceClass=device[4], bDeviceSubClass=device[5], bDeviceProtocol=device[6],
+        idVendor=unpack_from('<H', device, 8)[0],
+        idProduct=unpack_from('<H', device, 10)[0],
+        bcdDevice=unpack_from('<H', device, 12)[0],
+        lang_dict={0x409: {
+            'manufacturer': 'SN8 emulator (virtual)',
+            'product': 'J90S bootloader LAB - virtual',
+            'serialnumber': 'SN8-E80-LAB',
+        }},
+        config_list=[{
+            'bmAttributes': session.config[7],
+            # Configfs units are mA, USB descriptor units are 2mA.
+            'MaxPower': session.config[8] * 2,
+            'function_list': [functionfs.gadget.ConfigFunctionFFS(
+                name='e80',
+                getFunction=functools.partial(
+                    LoaderFunction, fs_list=descriptors, hs_list=high_speed,
+                    all_ctrl_recip=True,
+                ),
+            )],
+        }],
+    )
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('dump', type=Path)
+    parser.add_argument('--udc', help='Explicit dummy_udc.* name (required to publish)')
+    parser.add_argument('--emulate-flash', action='store_true',
+                        help='Allow documented ISP commands in private RAM flash only')
+    parser.add_argument('--probe', action='store_true',
+                        help='Discover descriptors offline; no root/FunctionFS needed')
+    args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO, format='%(levelname)s %(message)s')
+    session = LoaderSession(load(args.dump), emulate_flash=args.emulate_flash)
+    vid, pid = unpack_from('<HH', session.device, 8)
+    print('Firmware bootloader %04x:%04x; flash is private/in-memory only' % (vid, pid),
+          flush=True)
+    if args.probe:
+        print('Device:', session.device.hex())
+        print('Config:', session.config.hex())
+        print('Report:', session.report.hex())
+        return
+    if not args.udc:
+        parser.error('--udc dummy_udc.N is required (no automatic UDC selection)')
+    validate_udc(args.udc)
+    if not Path('/sys/kernel/config/usb_gadget').is_dir():
+        parser.error('Mount configfs and load libcomposite; see E80B-USB.md')
+    if Path('/sys/kernel/config/usb_gadget/sn8-e80-lab').exists():
+        parser.error('sn8-e80-lab already exists; stop its owner/inspect stale state first')
+    stopping = False
+
+    def stop(_signal, _frame):
+        nonlocal stopping
+        stopping = True
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    with make_gadget(session, args.udc) as gadget:
+        with select.epoll() as poller:
+            handlers = {}
+            for config_function in gadget._iterFunctions():
+                function = config_function.function
+                fd = function.eventfd.fileno()
+                poller.register(fd, select.EPOLLIN)
+                handlers[fd] = function.processEvents
+            LOG.info('Published SN8-E80-LAB; select ONLY this virtual device in SPICE')
+            while not stopping:
+                for fd, _ in poller.poll(0.25):
+                    handlers[fd]()
+    LOG.info('Gadget detached and cleaned up; private flash discarded')
+
+
+if __name__ == '__main__':
+    main()

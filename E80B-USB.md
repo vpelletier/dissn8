@@ -1,0 +1,157 @@
+# Virtual J90S bootloader for virt-manager USB redirection
+
+**Experimental integration scaffold, not a working end-to-end Bloody updater.**
+`e80_usb_gadget.py` exposes the dumped loader as a Linux virtual USB device.
+It does not open `/dev/bus/usb`, access a physical mouse, or save firmware.
+
+```text
+Windows Bloody -> SPICE usbredir -> virt-manager client's libusb
+  -> dummy_hcd virtual host -> dummy_udc -> FunctionFS -> SN8 loader
+```
+
+Run this on the **machine running virt-manager/virt-viewer**. SPICE USB
+redirection sources devices from that client, even if KVM is on another host.
+This is not libvirt “Add Hardware -> USB Host Device”; do not configure both.
+
+## Current boundaries
+
+- Device/config/HID/report descriptors come from an offline firmware session.
+  Linux serves standard enumeration, assigns the real USB address, and may
+  rewrite interface/endpoint/string indices. This is not wire-accurate SIE testing.
+- Actual class GET_REPORT/SET_REPORT requests execute a separate loader CPU.
+- Defaults to **no flash programming**. `--emulate-flash` enables only the
+  existing documented erase/program model, in private memory.
+- Unsupported behavior stalls and logs a traceback; that session's class
+  requests remain disabled until reconfiguration/reconnection. No fabricated
+  replies, ROM wrapping, or undocumented ISP commands.
+- **GET_REPORT remains a blocker:** depending on firmware state it can encounter
+  uninitialized RAM or the previously observed out-of-range MOVC. Descriptor
+  discovery alone is not proof that Bloody can communicate successfully.
+- Restart commands deliberately stall. Normal application execution, automatic
+  PID switching, interrupt mouse reports, and a complete update are not implemented.
+  The advertised interrupt endpoint is present but does not generate input.
+  At high speed its interval is converted to the USB high-speed encoding;
+  descriptors are therefore not byte-identical to full-speed hardware.
+- Flash persists across reconfiguration within the process; entering each new
+  session invalidates the application marker in that private copy to force
+  recovery. Exit discards everything. The input dump is never modified.
+- Product/serial strings are intentionally labelled **virtual / SN8-E80-LAB**;
+  VID:PID is firmware-derived (`09da:d022` for this J90S dump).
+- Only an explicit `dummy_udc.*` with driver identity `dummy_udc` is accepted.
+  No physical gadget controller is selected automatically.
+
+## 1. Offline check (unprivileged)
+
+From this checkout:
+
+```sh
+python e80_usb_gadget.py ../a4tech-bloody-secret/memdumps/J90S_memdump.txt --probe
+```
+
+This needs no FunctionFS package, kernel changes or VM. It should print the
+firmware descriptors and `09da:d022`.
+
+## 2. Prepare Linux (explicit administrator actions)
+
+Required: a kernel with `CONFIG_USB_DUMMY_HCD`, `CONFIG_USB_CONFIGFS`, and
+`CONFIG_USB_CONFIGFS_F_FS`; Python, `libaio`, and `functionfs==0.9.2`.
+On Arch the native AIO library is supplied by `libaio`. Use your normal package
+manager if it is absent.
+
+Create a local venv as your ordinary user, before using sudo:
+
+```sh
+uv venv .venv-gadget
+uv pip install --python .venv-gadget/bin/python 'functionfs==0.9.2'
+```
+
+Do not add this environment to version control. The following commands load
+virtual USB support; they do not unload/rebind physical USB host drivers:
+
+```sh
+sudo modprobe libcomposite
+sudo modprobe dummy_hcd
+```
+
+Inspect `/sys/kernel/config`: if configfs is not already mounted there, mount it:
+
+```sh
+sudo mount -t configfs none /sys/kernel/config
+```
+
+Do not mount over an existing configfs mount. List `/sys/class/udc/` and select
+the explicit dummy controller (typically `dummy_udc.0`). If there is no dummy
+controller, stop and resolve kernel/module availability; do not substitute a
+physical controller.
+
+## 3. Publish
+
+Start with programming disabled:
+
+```sh
+sudo .venv-gadget/bin/python e80_usb_gadget.py \
+  ../a4tech-bloody-secret/memdumps/J90S_memdump.txt --udc dummy_udc.0
+```
+
+For a later **in-memory programming** experiment, add `--emulate-flash`.
+Keep the terminal open for SETUP, STALL and firmware-fault logs.
+Only the named configfs gadget `sn8-e80-lab` is created. Existing gadgets are
+not removed; an existing gadget with that name causes startup to fail.
+
+On the client, `lsusb -d 09da:d022` should show the virtual device. Verify the
+**SN8-E80-LAB serial and virtual product string**, not just VID:PID: an actual
+mouse could share those IDs. `lsusb -v`/the sysfs device files can show strings.
+
+## 4. Redirect from virt-manager
+
+The Windows VM needs a **SPICE display** plus **USB redirection** devices/channels
+(usually “Add Hardware -> USB Redirection”, type SPICEVMC), and a USB controller.
+Use your existing VM setup or add these yourself; this tool does not edit VMs.
+The Linux SPICE client needs usbredir support and permission to open this
+virtual USB device (typically distribution usbredir/polkit integration).
+
+1. Open the VM console.
+2. Choose **Virtual Machine -> Redirect USB device** (wording varies).
+3. Select **only the virtual J90S bootloader / SN8-E80-LAB**, after matching its
+   bus/device and strings on Linux. Never select the real Bloody mouse.
+4. Check Windows Device Manager for the redirected HID and `VID_09DA&PID_D022`.
+5. Start Bloody and retain the gadget terminal log for the first failed request.
+
+No automatic redirection rules or global permission changes are installed.
+If the device is absent/greyed out, check SPICE USB channels, client libusb
+permissions, and any existing USB/HID redirection filters. Do not broadly
+allow all HID devices or run virt-manager as root just to bypass a restriction.
+Selection may work while Bloody detection fails; that is useful experimental
+evidence, not a successful protocol/update test.
+
+## Stop / cleanup
+
+Uncheck the device in the redirection dialog, then press Ctrl-C in the gadget
+terminal (SIGTERM is also handled). The FunctionFS library detaches this gadget,
+closes endpoints, unmounts its FunctionFS mounts, and removes its configfs nodes.
+It leaves shared configfs and kernel modules loaded intentionally.
+
+After an unclean SIGKILL/crash, inspect `/sys/kernel/config/usb_gadget/sn8-e80-lab`
+and outstanding FunctionFS mounts/processes before manual cleanup. Do not
+recursively delete configfs or unload shared modules. Startup refuses an
+existing gadget rather than destroying possibly live state.
+
+## Validation status
+
+Offline descriptor discovery and the session's private flash write/reconnect
+regression pass. Unit tests cover routing, descriptor caching, request limits,
+restart refusal, fault latching, and physical-controller rejection.
+Real FunctionFS 0.9.2 descriptor serialization and Gadget/Function construction
+were also checked without mounting or publishing a device.
+Run the full tests with the real dump:
+
+```sh
+SN8_E80B_DUMP=../a4tech-bloody-secret/memdumps/J90S_memdump.txt \
+  uv run --no-project --with ply --with functionfs==0.9.2 python -m unittest discover
+```
+
+**Not yet validated:** privileged FunctionFS publication, Linux host enumeration,
+SPICE redirection, Windows detection, or interaction with Bloody. The development
+session did not load modules, mount filesystems, access a physical USB device,
+or change VM configuration. Capture those stages incrementally; a live J90S
+capture is still needed to resolve ambiguous firmware/SIE behavior.
