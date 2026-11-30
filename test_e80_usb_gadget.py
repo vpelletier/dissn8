@@ -321,6 +321,7 @@ class WorkshopCaptureTest(unittest.TestCase):
 
     def test_restart_invalid_marker_reenters_loader_without_losing_flash(self):
         session = self.session(emulate_flash=True)
+        session.cpu.set_gpio_inputs(0, 0xa5)
         original = session.cpu.flash.copy()
         old_cpu = session.cpu
         session.request(0x21, 9, 0x307, 0, 64, bytes([7]) + bytes(63))
@@ -332,6 +333,7 @@ class WorkshopCaptureTest(unittest.TestCase):
         self.assertEqual(session.cpu.pc, 0x26)
         self.assertFalse(session.failed)
         self.assertFalse(session.restart_pending)
+        self.assertEqual(session.cpu.P0, 0xa5)
 
     def test_restart_valid_marker_preserves_flash_and_reports_application_blocker(self):
         session = self.session(emulate_flash=True)
@@ -340,12 +342,12 @@ class WorkshopCaptureTest(unittest.TestCase):
         original = session.cpu.flash.copy()
         session.request(0x21, 9, 0x307, 0, 64, bytes([7]) + bytes(63))
         with self.assertLogs('e80-gadget', level='ERROR') as logs:
-            with self.assertRaisesRegex(UnsupportedHardware, 'register 0xa5'):
+            with self.assertRaisesRegex(UnsupportedHardware, 'GPIO P0 input mask 0x01'):
                 session.cold_restart()
         self.assertIn('application-starting', '\n'.join(logs.output))
         self.assertEqual(session.cpu.flash, original)
         self.assertEqual(session.cpu.flash[0x100], 0xa4a4)
-        self.assertEqual(session.cpu.pc, 0x1b06)
+        self.assertEqual(session.cpu.pc, 0x1b6f)
         self.assertEqual(session.cpu.P0W, 0)
         self.assertEqual(session.cpu.P1W, 0)
         self.assertTrue(session.failed)

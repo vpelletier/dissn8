@@ -49,10 +49,12 @@ class LoaderSession:
         if not self.restart_pending:
             raise ValueError('No acknowledged restart is pending')
         self.flash = self.cpu.flash.copy()
+        board_inputs = {port: pins.copy() for port, pins in self.cpu._gpio_inputs.items()}
         self.restart_pending = False
         self.host = None
         self.cpu = SN8F22E80B(BytesIO(pack('<16384H', *self.flash)),
                              emulate_flash=self.emulate_flash)
+        self.cpu._gpio_inputs = board_inputs
         self.phase = 'reset'
         try:
             for _ in range(max_steps):
@@ -78,12 +80,16 @@ class LoaderSession:
     def enable(self):
         if self.restart_pending:
             raise RuntimeError('Cannot reconfigure while an acknowledged restart is pending')
+        board_inputs = None
         if self.cpu is not None:
             self.flash = self.cpu.flash.copy()
+            board_inputs = {port: pins.copy() for port, pins in self.cpu._gpio_inputs.items()}
         # Retain flash across reconnects, but always enter the loader. A real
         # application/restart lifecycle is deliberately NOT emulated here.
         self.flash[0x100] &= 0xff00
         self.cpu, _ = boot(self.flash, 0x26, emulate_flash=self.emulate_flash)
+        if board_inputs is not None:
+            self.cpu._gpio_inputs = board_inputs
         self.host = BootloaderHost(self.cpu)
         self.host.reset()
         self.host.controlWrite(0, 5, 1, 0, b'')

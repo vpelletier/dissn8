@@ -43,11 +43,13 @@ This is not libvirt “Add Hardware -> USB Host Device”; do not configure both
   gadget teardown and a functional cold reset with the **programmed flash and
   marker preserved**. This is not watchdog-timing emulation. Invalid markers
   re-enter recovery; valid markers enter the application.
-  P0W/P1W wake-enable storage is now supported. Application startup currently
-  stops at GPIO data register **P0 (0xA5)**, before EP0 initialization completes:
-  PC **0x1B06** in the original J95 dump, **0x1B55** after replaying the supplied
-  Workshop update. GPIO pin data, peripheral connections and wake events are
-  not yet modeled.
+  GPIO latches, direction/pull-up controls and P0W/P1W wake-enable storage
+  are now supported. Application startup passes GPIO initialization and stops
+  at an **unspecified external input P0.0**, before EP0 initialization completes:
+  diagnostic PC **0x1B6F** in the original J95 dump, **0x1BBE** after replaying
+  the supplied Workshop update. The bit-test instruction increments PC before
+  sampling, so these are one word after the failing instructions.
+  No board input levels, peripheral responses or wake events are invented.
   No application PID is synthesized. The gadget is detached before this failure,
   and the process exits with an explicit error. Application USB, automatic PID
   switching, interrupt mouse reports and a complete update remain unimplemented.
@@ -136,7 +138,7 @@ sudo .venv-gadget/bin/python e80_usb_gadget.py \
 
 Do not confuse simulated success with real hardware recovery. The final
 restart now detaches and runs reset, but application startup still encounters
-the GPIO blocker above; it does not yet return as a usable application device.
+the board-input blocker above; it does not yet return as a usable application device.
 Keep the terminal open for SETUP, STALL and firmware-fault logs. Each OUT report
 and IN response is logged as its **complete hex payload**, with byte count.
 OUT bytes are logged before firmware execution, including the report that

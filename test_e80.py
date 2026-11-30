@@ -63,7 +63,7 @@ class E80BTest(unittest.TestCase):
 
     def test_unmapped_and_unmodeled_addresses_fail(self):
         cpu = cpu_for()
-        for address in (0x480, 0x4ff, 0x600, 0x700, -1, 0xa5):
+        for address in (0x480, 0x4ff, 0x600, 0x700, -1, 0xb0):
             with self.subTest(address=address):
                 with self.assertRaises(UnsupportedHardware):
                     cpu.write(address, 1)

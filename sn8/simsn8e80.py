@@ -1,6 +1,6 @@
 """Experimental SN8F22E80B bootloader target using the shared SN8 CPU engine.
 
-Reference: SONiX SN8F22E80B family manual v1.9, sections 2, 11, 13, 14.
+Reference: SONiX SN8F22E80B family manual v1.9, sections 2, 5.7, 7, 11, 13, 14.
 Normal-mode CPU execution, USB EP0 and opt-in in-memory flash are supported.
 No clock-accurate timing, watchdog expiry or IRQ dispatch.
 Unsupported registers/peripherals/operations fail, rather than act as RAM.
@@ -38,6 +38,9 @@ REGISTERS = {
     # Manual 5.7.3/5.7.4: per-pin wake enables, reset zero.
     # These store configuration only; GPIO edge/wakeup execution is unmodeled.
     'P0W': 0x9b, 'P1W': 0x9c,
+    'P0M': 0xa0, 'P1M': 0xa1, 'P2M': 0xa2, 'P4M': 0xa3, 'P5M': 0xa4,
+    'P0': 0xa5, 'P1': 0xa6, 'P2': 0xa7, 'P4': 0xa8, 'P5': 0xa9,
+    'P0UR': 0xaa, 'P1UR': 0xab, 'P2UR': 0xac, 'P4UR': 0xad, 'P5UR': 0xae,
     'PECMD': 0xaf, 'UDA': 0xcc, 'USTATUS': 0xcd, 'USTATUS1': 0xce,
     'USB_INT_EN': 0xcf, 'EP_ACK': 0xd0, 'EP_NAK': 0xd1,
     'UCFG': 0xd2, 'UEPDIR': 0xd3, 'UEPISO': 0xd4,
@@ -53,6 +56,22 @@ for _index in range(7):
     REGISTERS['UE%iR_C' % _index] = 0xd6 + 2 * _index
 for _index in range(2, 7):
     REGISTERS['EP%iFIFO_ADDR' % _index] = 0xe7 + _index
+
+# Manual 7.2-7.4: data, direction, pull-up, available pins, writable pins.
+# P2.0 is input-only; P5.7 does not exist. Alternate pin functions are not modeled.
+GPIO_PORTS = {
+    0: (0xa5, 0xa0, 0xaa, 0xff, 0xff),
+    1: (0xa6, 0xa1, 0xab, 0xff, 0xff),
+    2: (0xa7, 0xa2, 0xac, 0xff, 0xfe),
+    4: (0xa8, 0xa3, 0xad, 0xff, 0xff),
+    5: (0xa9, 0xa4, 0xae, 0x7f, 0x7f),
+}
+GPIO_DATA_PORT = {layout[0]: port for port, layout in GPIO_PORTS.items()}
+GPIO_WRITE_MASKS = {
+    address: writable
+    for data, mode, pull, valid, writable in GPIO_PORTS.values()
+    for address in (data, mode, pull)
+}
 
 BITS = {
     'FZ': (0x86, 0), 'FDC': (0x86, 1), 'FC': (0x86, 2),
@@ -136,6 +155,9 @@ class SN8F22E80B(SN8):
         self.emulate_flash = emulate_flash
         self.flash_operations = []
         self.ram = [None] * 0x600
+        # Board inputs are unknown until explicitly driven or declared floating.
+        # They belong to the environment, so survive CPU reset.
+        self._gpio_inputs = {port: [0, 0, 0] for port in GPIO_PORTS}
         self.usb = EP0(self)
         self._initInstructions()
         # E80B 04xx/05xx are COM/COMM, not the old CPU's PUSH/POP.
@@ -187,11 +209,86 @@ class SN8F22E80B(SN8):
             raise UnsupportedHardware('Recursive indirect register access')
         return target
 
+    def set_gpio_inputs(self, port, value, mask=0xff):
+        """Explicit external digital drive, with no fabricated edge/IRQ events."""
+        if port not in GPIO_PORTS or not 0 <= value <= 255 or not 0 <= mask <= 255:
+            raise ValueError('Expected a GPIO port and byte value/mask')
+        mask &= GPIO_PORTS[port][3]
+        pins = self._gpio_inputs[port]
+        pins[0] = (pins[0] & ~mask) | (value & mask)
+        pins[1] |= mask
+        pins[2] &= ~mask
+
+    def set_gpio_floating(self, port, mask=0xff):
+        """Declare no external drive; enabled pull-ups may then resolve inputs."""
+        if port not in GPIO_PORTS or not 0 <= mask <= 255:
+            raise ValueError('Expected a GPIO port and byte mask')
+        mask &= GPIO_PORTS[port][3]
+        pins = self._gpio_inputs[port]
+        pins[1] &= ~mask
+        pins[2] |= mask
+
+    def _read_gpio(self, address, mask=0xff):
+        port = GPIO_DATA_PORT[address]
+        data, mode, pull, valid, _ = GPIO_PORTS[port]
+        mask &= valid
+        output = self.ram[mode]
+        external, driven, floating = self._gpio_inputs[port]
+        if mask & output & driven & (external ^ self.ram[data]):
+            raise UnsupportedHardware('GPIO P%i output contention is not modeled' % port)
+        inputs = mask & ~output
+        known = driven | (floating & self.ram[pull])
+        unknown = inputs & ~known
+        if unknown:
+            raise UnsupportedHardware(
+                'GPIO P%i input mask %#04x is unspecified at PC %#04x; '
+                'provide board inputs explicitly' % (port, unknown, self.pc))
+        value = ((self.ram[data] & output)
+                 | (external & driven & ~output)
+                 | (floating & self.ram[pull] & ~output))
+        return value & mask
+
+    def setBit(self, address, bit):
+        if address not in GPIO_DATA_PORT:
+            return super().setBit(address, bit)
+        # A port bit write changes only that output latch, including when the
+        # pin is currently input. It must not sample unrelated input pins.
+        self.pc += 1
+        self.write(address, self.ram[address] | (1 << bit))
+        self.tic()
+
+    def clearBit(self, address, bit):
+        if address not in GPIO_DATA_PORT:
+            return super().clearBit(address, bit)
+        self.pc += 1
+        self.write(address, self.ram[address] & ~(1 << bit))
+        self.tic()
+
+    def testBitZero(self, address, bit):
+        if address not in GPIO_DATA_PORT:
+            return super().testBitZero(address, bit)
+        self.pc += 1
+        if not self._read_gpio(address, 1 << bit):
+            self.pc += 1
+            self.tic()
+        self.tic()
+
+    def testBitOne(self, address, bit):
+        if address not in GPIO_DATA_PORT:
+            return super().testBitOne(address, bit)
+        self.pc += 1
+        if self._read_gpio(address, 1 << bit):
+            self.pc += 1
+            self.tic()
+        self.tic()
+
     def read(self, address):
         self._check_address(address)
         if address in (REGISTERS['UFRMNO_L'], REGISTERS['UFRMNO_H'], REGISTERS['UPID']):
             raise UnsupportedHardware('USB frame/pin state is not implemented')
-        if address in (0x90, 0x91):
+        if address in GPIO_DATA_PORT:
+            value = self._read_gpio(address)
+        elif address in (0x90, 0x91):
             value = self.read(self._indirect(address))
         elif address in (REGISTERS['PECMD'], REGISTERS['WDTR']):
             raise UnsupportedHardware('Read from write-only register %#x' % address)
@@ -234,7 +331,7 @@ class SN8F22E80B(SN8):
         masks = {0x86: 0xff, 0x87: 7, 0x94: 0x3f, 0x9c: 0xbf, 0xef: 0x87,
                  0xcf: 0x3f, 0xd0: 0x3f, 0xd1: 0x3f, 0xd5: 0xf8,
                  0xd6: 0x7f}
-        self.ram[address] = value & masks.get(address, 0xff)
+        self.ram[address] = value & GPIO_WRITE_MASKS.get(address, masks.get(address, 0xff))
 
     def _flashCommand(self, command):
         """Apply one documented command atomically to this instance's flash.
