@@ -174,7 +174,7 @@ class FunctionFSTest(unittest.TestCase):
         from e80_usb_gadget import make_gadget
         session = self.make_session()
         with patch('functionfs.gadget.Gadget') as gadget:
-            make_gadget(session, 'dummy_udc.0')
+            make_gadget(session, 'dummy_udc.0', firmware_identity=False)
         options = gadget.call_args.kwargs
         self.assertEqual(options['lang_dict'], {0x409: {
             'manufacturer': 'A4Tech Co., Ltd.', 'product': 'USB Device',
@@ -191,7 +191,7 @@ class FunctionFSTest(unittest.TestCase):
     def test_raw_firmware_identity_has_no_synthetic_strings(self):
         from e80_usb_gadget import make_gadget
         with patch('functionfs.gadget.Gadget') as gadget:
-            make_gadget(self.make_session(), 'dummy_udc.0', firmware_identity=True)
+            make_gadget(self.make_session(), 'dummy_udc.0')
         self.assertEqual(gadget.call_args.kwargs['lang_dict'], {})
 
     def test_full_speed_set_before_function_start(self):
@@ -248,6 +248,52 @@ class RealLoaderTest(unittest.TestCase):
         self.assertEqual(reply[:40], data[:40])
         session.enable()
         self.assertEqual(session.cpu.flash[0x2200:0x2210], [0x1234] * 16)
+
+
+@unittest.skipUnless(os.environ.get('SN8_USB_DUMP'), 'Set SN8_USB_DUMP to the J95 dump')
+class WorkshopCaptureTest(unittest.TestCase):
+    """Initial real-hardware exchanges, capture SHA256 5d8f33d1...85d7487."""
+
+    def session(self, **kwargs):
+        from boot_probe import load
+        session = LoaderSession(load(Path(os.environ['SN8_USB_DUMP'])), **kwargs)
+        session.enable()
+        return session
+
+    def test_captured_descriptors_and_all_three_detection_replies(self):
+        session = self.session()
+        # Original capture frames 1-6, 11-12 and 39-40.
+        self.assertEqual(session.device, bytes.fromhex('1201100100000040da0922d0020000000001'))
+        self.assertEqual(session.config, bytes.fromhex(
+            '090222000101008032090400000103000000092100010001221800070581031000ff'))
+        self.assertEqual(session.report, bytes.fromhex(
+            '0622ff0ae002a101850709a6150026ff007508953fb102c0'))
+        session.request(0x21, 0x0a, 0, 0, 0)
+        # Original frames 51-54, 63-66, 71-74.
+        for command, payload in ((6, '0f4a'), (4, 'c31445e9'), (4, 'c31445e9')):
+            report = (bytes([7, command]) + bytes(6)).ljust(64, b'\0')
+            expected = (report[:8] + bytes.fromhex(payload)).ljust(64, b'\0')
+            session.request(0x21, 9, 0x307, 0, 64, report)
+            self.assertEqual(session.request(0xa1, 1, 0x307, 0, 64), expected)
+
+    def test_first_captured_program_requires_explicit_flash_opt_in(self):
+        # Original frame 75: first report immediately after detection.
+        report = bytes.fromhex(
+            '0701780100e00000ffff3900ffff1c940f4a00000000ffff25812581258125817d81258124811a81'
+            '000000000000000000000000000000000000000000000000')
+        self.assertEqual(len(report), 64)
+        session = self.session()
+        original = session.cpu.flash.copy()
+        with self.assertLogs('e80-gadget', level='ERROR') as logs:
+            with self.assertRaises(EndpointStall):
+                session.request(0x21, 9, 0x307, 0, 64, report)
+        self.assertIn('opt-in in-memory flash is disabled', '\n'.join(logs.output))
+        self.assertEqual(session.cpu.flash, original)
+        session = self.session(emulate_flash=True)
+        session.request(0x21, 9, 0x307, 0, 64, report)
+        self.assertEqual(session.cpu.flash[0x100:0x110], [
+            int.from_bytes(report[i:i + 2], 'little') for i in range(8, 40, 2)
+        ])
 
 
 if __name__ == '__main__':

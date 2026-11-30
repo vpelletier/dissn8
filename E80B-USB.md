@@ -48,13 +48,13 @@ This is not libvirt “Add Hardware -> USB Host Device”; do not configure both
 - Flash persists across reconfiguration within the process; entering each new
   session invalidates the application marker in that private copy to force
   recovery. Exit discards everything. The input dump is never modified.
-- Manufacturer is **A4Tech Co., Ltd.**, product is **USB Device** (combined
-  display name: **A4Tech Co., Ltd. USB Device**). No synthetic serial is
-  advertised. VID:PID is firmware-derived (`09da:d022` for this J95 dump).
-  The raw dumped loader actually has zero manufacturer/product/serial indices;
-  the two readable strings are an explicit naming override, not recovered
-  firmware strings. Other firmware-derived identity fields remain unchanged.
-  `--firmware-identity` removes those overrides for a no-device-strings baseline.
+- Default identity now matches the firmware: **no manufacturer/product/serial
+  string indices**. `--firmware-identity` explicitly selects this default.
+  VID:PID is firmware-derived (`09da:d022` for this J95 dump). The UI may still
+  display **A4Tech Co., Ltd. USB Device** from its USB ID database.
+  `--named-identity` restores the experimental A4Tech manufacturer / USB Device
+  product overrides. The owner observed Bloody detection only **without** those
+  overrides; do not use them for the working configuration.
 - Only an explicit `dummy_udc.*` with driver identity `dummy_udc` is accepted.
   No physical gadget controller is selected automatically.
 
@@ -114,6 +114,18 @@ sudo .venv-gadget/bin/python e80_usb_gadget.py \
 ```
 
 For a later **in-memory programming** experiment, add `--emulate-flash`.
+The observed software starts programming automatically after three successful
+probe exchanges. Without this option the first erase is intentionally blocked.
+For that experiment, restart with:
+
+```sh
+sudo .venv-gadget/bin/python e80_usb_gadget.py \
+  ../a4tech-bloody-secret/memdumps/J95_memdump.txt --udc dummy_udc.0 \
+  --firmware-identity --emulate-flash
+```
+
+Do not confuse simulated success with real hardware recovery. The final
+application restart is still deliberately blocked by this bridge.
 Keep the terminal open for SETUP, STALL and firmware-fault logs.
 Only the named configfs gadget `sn8-e80-lab` is created. Existing gadgets are
 not removed; an existing gadget with that name causes startup to fail.
@@ -148,10 +160,9 @@ allow all HID devices or run virt-manager as root just to bypass a restriction.
 Selection may work while Bloody detection fails; that is useful experimental
 evidence, not a successful protocol/update test.
 
-After changing the name, stop/restart the gadget and reconnect it in SPICE so
-Windows sees the new descriptors. Naming alone may not make Bloody probe the
-device: its bootloader VID/PID and HID usages remain those in the J95 dump,
-not the normal application's identity. No application PID is spoofed.
+After changing identity, stop/restart the gadget and reconnect it in SPICE so
+Windows sees the new descriptors. Its VID/PID and HID usages remain those in
+the J95 dump; no application PID is spoofed.
 
 If a real forwarded loader with the same VID/PID works but this does not, use
 the firmware identity baseline to remove the synthetic strings as a variable:
@@ -192,6 +203,10 @@ is logged rather than retried or treated as an emulator fault.
 Offline J95 descriptor discovery and the session's private flash
 write/GET_REPORT/reconnect regression pass. Unit tests cover routing, descriptor caching, request limits,
 restart refusal, fault latching, and physical-controller rejection.
+The supplied real-hardware Workshop capture's 15 bootloader descriptor responses
+and all three initial probe replies match the J95 dump byte-for-byte. All 977
+captured application writes also replay successfully with in-memory flash
+enabled; see `../RE_BATCHES/20261130-workshop-bootloader/README.md`.
 Real FunctionFS 0.9.2 descriptor serialization and Gadget/Function construction
 were also checked without mounting or publishing a device.
 Run the full tests with J95 for the bridge and J90S for its existing CPU/USB
@@ -203,8 +218,10 @@ SN8_USB_DUMP=../a4tech-bloody-secret/memdumps/J95_memdump.txt \
   uv run --no-project --with ply --with functionfs==0.9.2 python -m unittest discover
 ```
 
-**Not yet validated:** privileged FunctionFS publication, Linux host enumeration,
-SPICE redirection, Windows detection, or interaction with Bloody. The development
-session did not load modules, mount filesystems, access a physical USB device,
-or change VM configuration. Capture those stages incrementally; a live matching J95
-capture is still needed to resolve ambiguous firmware/SIE behavior.
+**Operator-observed:** publication, redirection and Bloody feature-report probing
+work with firmware identity, reaching the first flash erase. With programming
+disabled, that erase predictably faults and latches the session. Full live
+programming and application restart are not established.
+The agent's development session did not load modules, mount filesystems, access
+a physical USB device, or change VM configuration. Offline replay does not
+establish exact FunctionFS on-wire descriptor equality.

@@ -156,7 +156,7 @@ def configure_full_speed(function_path):
     (gadget_path / 'max_speed').write_text('full-speed')
 
 
-def make_gadget(session, udc, *, firmware_identity=False):
+def make_gadget(session, udc, *, firmware_identity=True):
     # Optional dependency: offline tests and --probe need only the emulator.
     import functionfs
     import functionfs.ch9
@@ -221,8 +221,12 @@ def main():
                         help='Allow documented ISP commands in private RAM flash only')
     parser.add_argument('--probe', action='store_true',
                         help='Discover descriptors offline; no root/FunctionFS needed')
-    parser.add_argument('--firmware-identity', action='store_true',
-                        help='Omit naming overrides to match the dumped loader string indices')
+    identity = parser.add_mutually_exclusive_group()
+    identity.add_argument('--firmware-identity', dest='firmware_identity',
+                          action='store_true', default=True,
+                          help='Match dumped loader string indices (default; required for observed detection)')
+    identity.add_argument('--named-identity', dest='firmware_identity', action='store_false',
+                          help='Experimental A4Tech naming override; prevents observed Bloody detection')
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format='%(levelname)s %(message)s')
     session = LoaderSession(load(args.dump), emulate_flash=args.emulate_flash)
@@ -257,7 +261,7 @@ def main():
                 fd = function.eventfd.fileno()
                 poller.register(fd, select.EPOLLIN)
                 handlers[fd] = function.processEvents
-            LOG.info('Published A4Tech Co., Ltd. USB Device (%04x:%04x) on %s; '
+            LOG.info('Published firmware bootloader (%04x:%04x) on %s; '
                      'match its dummy_hcd bus/device before SPICE redirection',
                      vid, pid, args.udc)
             LOG.info('Full-speed only; string identity: %s',
