@@ -386,14 +386,17 @@ class WorkshopCaptureTest(unittest.TestCase):
             session.cpu.flash[0x100] = 0xa4a4
             original = session.cpu.flash.copy()
             session.request(0x21, 9, 0x307, 0, 64, bytes([7]) + bytes(63))
-            with self.assertRaisesRegex(UnsupportedHardware, 'Application USB attached'):
-                session.cold_restart()
+            session.cold_restart()
         self.assertIn('not established by USB capture', '\n'.join(logs.output))
         self.assertEqual(session.cpu.flash, original)
         self.assertEqual(session.cpu._gpio_inputs[0][1] & 9, 9)
         self.assertEqual(session.cpu._gpio_inputs[5][1] & 0x30, 0x30)
         self.assertEqual(session.cpu.high_clock_divider, 4)
         self.assertEqual(session.cpu.TC1M, 0xa4)
+        self.assertEqual(session.phase, 'application')
+        self.assertEqual(session.device[8:12], bytes.fromhex('da09451d'))
+        self.assertFalse(session.failed)
+        self.assertFalse(session.restart_pending)
 
     def test_normal_boot_preserves_original_marker_and_runs_application(self):
         from boot_probe import load
@@ -420,16 +423,29 @@ class WorkshopCaptureTest(unittest.TestCase):
         session = LoaderSession(flash, boot_mode='normal', gpio_inputs=assumptions,
                                 high_clock_divider=4)
         with self.assertLogs('e80-gadget'):
-            with self.assertRaisesRegex(UnsupportedHardware, 'Application USB attached'):
-                session.boot_normal()
+            session.boot_normal()
         self.assertEqual(session.cpu.flash, flash)
-        self.assertEqual(session.phase, 'application-starting')
+        self.assertEqual(session.phase, 'application')
         self.assertEqual(session.cpu.flash_operations, [])
         self.assertEqual(session.cpu.TC1M, 0xa4)
         self.assertEqual(session.cpu.ram[0xbe], 0x7d)
         self.assertTrue(session.cpu.FUDE)
         self.assertEqual(session.cpu.UCFG & 0x31, 0x31)
-        self.assertIsNone(session.device)
+        self.assertEqual(session.device, bytes.fromhex('1201100100000040da09451d360001020001'))
+        self.assertEqual({i: len(report) for i, report in session.reports.items()},
+                         {0: 64, 1: 58, 2: 133})
+        self.assertEqual(session.strings, {1: 'COMPANY ', 2: 'USB Device '})
+        session.enable()
+        for interface in range(3):
+            session.request(0x21, 0x0a, 0, interface, 0)
+            self.assertEqual(session.request(0x81, 6, 0x2200, interface, 255),
+                             session.reports[interface])
+            self.assertEqual(session.request(0x81, 6, 0x2100, interface, 9),
+                             session.hid_descriptors[interface])
+        session.request(0x21, 9, 0x200, 0, 1, b'\0')
+        self.assertTrue(session.configured)
+        self.assertFalse(session.failed)
+        self.assertEqual(session.cpu.flash, flash)
 
     def test_normal_boot_without_clock_ratio_fails_at_timer_enable(self):
         from boot_probe import load

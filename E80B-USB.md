@@ -1,7 +1,7 @@
-# Virtual J95 bootloader for virt-manager USB redirection
+# Virtual J95 firmware for virt-manager USB redirection
 
 **Experimental integration scaffold, not a working end-to-end Bloody updater.**
-`e80_usb_gadget.py` exposes the dumped loader as a Linux virtual USB device.
+`e80_usb_gadget.py` exposes the loader or application as a Linux virtual USB device.
 It does not open `/dev/bus/usb`, access a physical mouse, or save firmware.
 
 The bridge target is now **J95_memdump.txt**, with **SN8F22E84B** hardware
@@ -14,7 +14,7 @@ This is the dumped J95 loader, not automatically the older loader from the
 
 ```text
 Windows Bloody -> SPICE usbredir -> virt-manager client's libusb
-  -> dummy_hcd virtual host -> dummy_udc -> FunctionFS -> SN8 loader
+  -> dummy_hcd virtual host -> dummy_udc -> FunctionFS -> SN8 firmware
 ```
 
 Run this on the **machine running virt-manager/virt-viewer**. SPICE USB
@@ -26,7 +26,7 @@ This is not libvirt “Add Hardware -> USB Host Device”; do not configure both
 - Device/config/HID/report descriptors come from an offline firmware session.
   Linux serves standard enumeration, assigns the real USB address, and may
   rewrite interface/endpoint/string indices. This is not wire-accurate SIE testing.
-- Actual class GET_REPORT/SET_REPORT requests execute a separate loader CPU.
+- Actual class GET_REPORT/SET_REPORT requests execute firmware.
   HID SET_IDLE also executes firmware: the J95 dump ACKs it. It must not be
   rejected merely because its value is not feature-report ID 7.
 - Defaults to **no flash programming**. `--emulate-flash` enables only the
@@ -54,18 +54,24 @@ This is not libvirt “Add Hardware -> USB Host Device”; do not configure both
   pin levels for an experimental board configuration. They are logged as
   unverified assumptions and survive cold reset/reconfiguration. Conflicting
   assignments and nonexistent pins are rejected.
-  No application PID is synthesized. The gadget is detached before this failure,
-  and the process exits with an explicit error. Application USB, automatic PID
-  switching, interrupt mouse reports and a complete update remain unimplemented.
-  The advertised interrupt endpoint is present but does not generate input.
+  With the explicit clock/GPIO options below, the application now receives a
+  virtual bus reset, handles USB interrupts and provides descriptors for
+  **09da:1d45**, three HID interfaces and its actual strings. The detached
+  gadget is recreated with those firmware-derived descriptors, including after
+  programming. No PID is synthesized and no flash is lost across the handoff.
+  Interrupt IN forwarding uses asynchronous Linux completion before firmware
+  ACK; packets are not invented. Sensor/motion behavior and live Windows
+  re-enumeration have not been validated.
   The gadget now explicitly sets configfs `max_speed` to `full-speed` before
   UDC binding and supplies only full-speed descriptors, matching the USB 1.1
   loader rather than introducing a synthetic high-speed mode.
-- Flash persists across reconfiguration within the process; entering each new
-  session invalidates the application marker in that private copy to force
-  recovery. Exit discards everything. The input dump is never modified.
-- Default identity now matches the firmware: **no manufacturer/product/serial
-  string indices**. `--firmware-identity` explicitly selects this default.
+- Flash persists across reconfiguration within the process; loader-mode sessions
+  invalidate the private marker to force recovery. Application reconfiguration
+  never invalidates it. Exit discards everything. The input dump is never modified.
+- Default identity matches the firmware: the **loader** has no
+  manufacturer/product/serial string indices; the **application** supplies
+  `COMPANY ` and `USB Device ` (including trailing spaces).
+  `--firmware-identity` explicitly selects this default.
   VID:PID is firmware-derived (`09da:d022` for this J95 dump). The UI may still
   display **A4Tech Co., Ltd. USB Device** from its USB ID database.
   `--named-identity` restores the experimental A4Tech manufacturer / USB Device
@@ -104,19 +110,38 @@ python e80_usb_gadget.py ../a4tech-bloody-secret/memdumps/J95_memdump.txt \
 ```
 
 The GPIO levels and High_Fcpu=Fhosc/4 are **explicit lab assumptions, not measured
-hardware or decoded code options**. This executes past TC1 timer setup and
-reaches the startup instruction limit in the application loop, with USB
-attachment configured but EP0 still disabled. Without GPIO assumptions it stops
+hardware or decoded code options**. This executes past TC1 timer setup, issues
+USB bus reset and obtains the application's device/configuration, three report
+descriptors and strings through its interrupt handler. Without GPIO assumptions it stops
 on unknown board inputs; without a clock divider it stops when enabling the
 Fhosc timer. `--emulate-flash` is not necessary for this startup test.
 
-**Normal startup is selectable, but usable normal-mode USB is not implemented.**
-The current command exits with status 1 with an application USB/IRQ-host diagnostic, before
-publishing any gadget. It does not use captured/static application descriptors
-to pretend that the firmware completed startup. The same `--boot-mode normal`
-option is accepted alongside `--udc`, but cannot yet create a normal mouse.
+The probe succeeds offline. Replace `--probe` with `--udc dummy_udc.0` and run
+with sudo to publish the application directly. Publication after loader restart
+uses the same firmware-backed path. This is not yet a validated working mouse.
 This mode runs the application already in the supplied dump; an update made
 by a previous process was private memory and was not saved back to that dump.
+
+### SOF-driven application processing (additional explicit lab inputs)
+
+Unlike the descriptor-only probe, the live bridge delivers functional USB SOF
+events and runs the application's main loop. The five startup inputs alone are
+insufficient: the original dump then samples unspecified **P5.2** (PC 1DCF).
+An all-high **experimental** configuration tested for 100 offline functional
+frames adds:
+
+```sh
+--gpio-input P5.2=1 --gpio-input P5.3=1 --gpio-input P1.4=1 \
+--gpio-input P1.0=1 --gpio-input P1.1=1 --gpio-input P1.2=1 --gpio-input P1.5=1
+```
+
+Supply these **in addition** to the five inputs and `--high-clock-divider 4`
+above for live application processing or a loader-to-application handoff.
+They are not measured button/sensor levels. Unknown pins, contention and
+unsupported peripherals still fail explicitly; a faulted application CPU must
+be restarted rather than skipping its failed instruction on reconfiguration.
+The bridge uses functional instruction budgets, not real-time chip timing.
+Suspend/wake and an attached motion sensor are not implemented.
 
 ## 2. Prepare Linux (explicit administrator actions)
 
@@ -242,14 +267,14 @@ Use the offline replay first. Append these options to its `--restart-probe` comm
 ```
 
 These are **declared lab inputs/clock configuration, not measured hardware**.
-They get the captured updated image past GPIO and TC1 startup; application USB
-hosting is still not implemented (EP0 remains disabled at the instruction
-limit). Without overrides, unknown inputs
+They get the captured updated image past GPIO/TC1 startup and through application
+USB reset/enumeration. SOF-driven runtime additionally needs the explicit
+inputs listed above. Without overrides, unknown inputs
 remain errors rather than silently becoming high or low.
 
 The same options are accepted by `e80_usb_gadget.py` alongside
 `--udc dummy_udc.0 --emulate-flash`. Do not repeat live flashing merely to
-rediscover the application-host blocker: offline replay is sufficient for the next work.
+rediscover board-input/peripheral blockers: offline replay is sufficient for the next work.
 For hardware-faithful pin values we need board routing/pull-resistor evidence or
 electrical measurements, not another USB capture.
 

@@ -1,8 +1,8 @@
 #!/usr/bin/env python
-"""Experimental J95 (SN8F22E84B) loader -> FunctionFS -> dummy_hcd -> SPICE USB.
+"""Experimental J95 (SN8F22E84B) firmware -> FunctionFS -> dummy_hcd -> SPICE USB.
 
 No physical USB access. Flash changes exist only in process memory.
-Linux owns standard enumeration; class requests execute the dumped loader.
+Linux owns standard enumeration; class requests execute the supplied firmware.
 """
 import argparse
 import ctypes
@@ -18,8 +18,8 @@ from struct import pack, unpack_from
 
 from boot_probe import load
 from e80_bootloader import boot, enumerate_loader
-from sn8.simsn8 import EndpointStall
-from sn8.simsn8e80 import BootloaderHost, SN8F22E80B, UnsupportedHardware
+from sn8.simsn8 import EndpointNAK, EndpointStall
+from sn8.simsn8e80 import ApplicationHost, BootloaderHost, SN8F22E80B, UnsupportedHardware
 
 LOG = logging.getLogger('e80-gadget')
 
@@ -60,6 +60,12 @@ class LoaderSession:
         # Descriptor discovery uses a separate CPU: Linux subsequently serves
         # these descriptors, not the firmware's EP0 state machine.
         self.device = self.config = self.report = None
+        self.reports = {}
+        self.hid_descriptors = {}
+        self.strings = {}
+        self.configured = False
+        self.usb_epoch = 0
+        self.frame = 0
         if boot_mode == 'loader':
             _, self.device, self.config, self.report = enumerate_loader(flash)
         self.flash = flash.copy()
@@ -99,7 +105,7 @@ class LoaderSession:
         The loader uses a watchdog loop to reset after the status ACK. This is
         an explicit functional cold-reset handoff, not watchdog timing emulation.
         Never publish an application PID unless its firmware can initialize and
-        provide descriptors; currently GPIO/IRQ support blocks that path.
+        provide descriptors through its bus-reset/interrupt handling.
         """
         if not self.restart_pending:
             raise ValueError('No acknowledged restart is pending')
@@ -126,15 +132,13 @@ class LoaderSession:
                     self.phase = 'application-starting'
                 if (self.phase == 'application-starting' and self.cpu.FUDE
                         and self.cpu.UCFG & 0x31 == 0x31 and self.cpu.UE0R & 0x80):
-                    raise UnsupportedHardware(
-                        'Application EP0 enabled, but application USB/IRQ host is not implemented')
+                    self._prepare_application()
+                    return
                 self.cpu.step()
             if (self.phase == 'application-starting' and self.cpu.FUDE
                     and self.cpu.UCFG & 0x31 == 0x31):
-                raise UnsupportedHardware(
-                    'Application USB attached at startup instruction limit; '
-                    'application bus-reset/IRQ host is not implemented '
-                    '(EP0 enabled=%s)' % bool(self.cpu.UE0R & 0x80))
+                self._prepare_application()
+                return
             raise TimeoutError('Reset/startup instruction limit at PC %#04x' % self.cpu.pc)
         except (UnsupportedHardware, TimeoutError, ValueError, IndexError):
             self.failed = True
@@ -148,9 +152,89 @@ class LoaderSession:
                           self.cpu.disassemble_at(instruction_pc))
             raise
 
+    def _prepare_application(self):
+        """Perform real firmware bus reset/enumeration before publishing Linux USB."""
+        host = ApplicationHost(self.cpu)
+        host.reset()
+        device = host.controlRead(0x80, 6, 0x100, 0, 18)
+        header = host.controlRead(0x80, 6, 0x200, 0, 9)
+        if (len(device) != 18 or device[:2] != b'\x12\x01'
+                or device[7] != 64 or device[17] != 1):
+            raise UnsupportedHardware('Unsupported application device descriptor/EP0 size')
+        if len(header) != 9 or header[:2] != b'\x09\x02':
+            raise ValueError('Invalid application configuration header')
+        config = host.controlRead(0x80, 6, 0x200, 0, int.from_bytes(header[2:4], 'little'))
+        if len(config) != int.from_bytes(header[2:4], 'little'):
+            raise ValueError('Short application configuration descriptor')
+        if config[5:7] != b'\x01\x00':
+            raise UnsupportedHardware('Only configuration 1 without a configuration string is supported')
+        reports, hids, interfaces = {}, {}, set()
+        endpoints = set()
+        interface = None
+        for descriptor in split_descriptors(config[9:]):
+            if descriptor[1] == 4:
+                if (len(descriptor) != 9 or descriptor[3] or descriptor[5] != 3
+                        or descriptor[8]):
+                    raise UnsupportedHardware('Only alternate-zero HID interfaces are supported')
+                interface = descriptor[2]
+                if interface != len(interfaces):
+                    raise UnsupportedHardware('Application interfaces must be ordered and contiguous')
+                interfaces.add(interface)
+            elif descriptor[1] == 0x21:
+                if interface is None or len(descriptor) != 9 or descriptor[5:7] != b'\x01\x22':
+                    raise UnsupportedHardware('Unsupported HID descriptor layout')
+                hids[interface] = descriptor
+                length = int.from_bytes(descriptor[7:9], 'little')
+                reports[interface] = host.controlRead(0x81, 6, 0x2200, interface, length)
+                if len(reports[interface]) != length:
+                    raise ValueError('Short application report descriptor')
+            elif descriptor[1] == 5:
+                # This bridge handles interrupt IN endpoints; don't silently
+                # publish descriptors for an unsupported transfer direction/type.
+                if (len(descriptor) != 7 or not 0x81 <= descriptor[2] <= 0x86
+                        or descriptor[2] in endpoints or descriptor[3] != 3
+                        or not 1 <= int.from_bytes(descriptor[4:6], 'little') <= 64
+                        or not descriptor[6]):
+                    raise UnsupportedHardware('Only application interrupt IN endpoints are supported')
+                endpoints.add(descriptor[2])
+        if interfaces != set(reports) or interfaces != set(range(config[4])):
+            raise ValueError('Application interfaces/report descriptors do not match')
+        strings = {}
+        if any(device[14:17]):
+            languages = host.controlRead(0x80, 6, 0x300, 0, 255)
+            if languages != bytes.fromhex('04030904'):
+                raise UnsupportedHardware('Only firmware English-US strings are supported')
+            for index in set(device[14:17]) - {0}:
+                raw = host.controlRead(0x80, 6, 0x300 | index, 0x409, 255)
+                if len(raw) < 2 or raw[0] != len(raw) or raw[1] != 3:
+                    raise ValueError('Invalid firmware string descriptor')
+                strings[index] = raw[2:].decode('utf-16-le')
+        self.device, self.config = device, config
+        self.reports, self.hid_descriptors, self.strings = reports, hids, strings
+        self.report = reports.get(0, b'')
+        self.host = host
+        self.boot_mode = 'normal'
+        self.phase = 'application'
+        self.failed = self.restart_pending = self.configured = False
+        LOG.info('Firmware application descriptors obtained: %04x:%04x, %i HID interfaces',
+                 *unpack_from('<HH', device, 8), len(reports))
+
     def enable(self):
         if self.boot_mode != 'loader':
-            raise RuntimeError('Normal application USB is not ready for publication')
+            if self.phase != 'application':
+                raise RuntimeError('Normal application USB is not ready for publication')
+            if self.failed:
+                raise UnsupportedHardware(
+                    'Application CPU fault is latched; restart the process with the missing '
+                    'board/peripheral configuration (reconfiguration cannot skip a failed instruction)')
+            self.usb_epoch += 1
+            self.host = ApplicationHost(self.cpu)
+            self.host.reset()
+            self.host.controlWrite(0, 5, 1, 0, b'')
+            self.host.controlWrite(0, 9, self.config[5], 0, b'')
+            self.configured = True
+            self.failed = False
+            return
         if self.restart_pending:
             raise RuntimeError('Cannot reconfigure while an acknowledged restart is pending')
         board_inputs = None
@@ -172,9 +256,43 @@ class LoaderSession:
         self.host.controlWrite(0, 9, self.config[5], 0, b'')
         self.failed = False
 
+    def advance_frame(self, steps=512):
+        """Functional host progress, not a clock-accurate 1 ms CPU budget."""
+        if self.boot_mode == 'loader' or not self.configured or self.failed:
+            return
+        self.frame = (self.frame + 1) & 2047
+        self.cpu.usb.sof(self.frame)
+        try:
+            for _ in range(steps):
+                self.cpu.step()
+        except (UnsupportedHardware, ValueError, IndexError):
+            self.failed = True
+            LOG.exception('Application runtime stopped at PC %04x [last instruction %04x: %s]',
+                          self.cpu.pc, self.cpu.last_instruction_pc,
+                          self.cpu.disassemble_at(self.cpu.last_instruction_pc))
+            raise
+
     def request(self, request_type, request, value, index, length, data=b''):
         if getattr(self, 'boot_mode', 'loader') != 'loader':
-            raise EndpointStall()
+            if self.failed or self.phase != 'application' or self.host is None:
+                raise EndpointStall()
+            # FunctionFS owns HID descriptors by interface, not just interface 0.
+            if request_type == 0x81 and request == 6 and value in (0x2100, 0x2200):
+                descriptors = self.reports if value == 0x2200 else self.hid_descriptors
+                if index not in descriptors:
+                    raise EndpointStall()
+                return descriptors[index][:length]
+            try:
+                if request_type & 0x80:
+                    return self.host.controlRead(request_type, request, value, index, length)
+                if length != len(data):
+                    raise EndpointStall()
+                self.host.controlWrite(request_type, request, value, index, data)
+                return None
+            except (UnsupportedHardware, TimeoutError, ValueError, IndexError):
+                self.failed = True
+                LOG.exception('Application firmware fault; class requests disabled')
+                raise EndpointStall() from None
         # Kernel serves device/config/string descriptors. HID/report descriptors
         # belong to FunctionFS and are served from actual firmware discovery.
         if request_type == 0x81 and request == 6 and index == 0:
@@ -255,12 +373,19 @@ def handle_setup(session, ep0, request_type, request, value, index, length):
         LOG.info('EP0 request no longer pending (host cancellation/replacement)')
 
 
-def descriptor_list(raw, functionfs):
-    result = []
+def split_descriptors(raw):
     while raw:
         if len(raw) < 2 or not 2 <= raw[0] <= len(raw):
             raise ValueError('Invalid firmware descriptor')
-        size, kind = raw[:2]
+        size = raw[0]
+        yield raw[:size]
+        raw = raw[size:]
+
+
+def descriptor_list(raw, functionfs):
+    result = []
+    for descriptor in split_descriptors(raw):
+        size, kind = descriptor[:2]
         if kind == 4:
             cls = functionfs.ch9.USBInterfaceDescriptor
         elif kind == 5:
@@ -276,8 +401,7 @@ def descriptor_list(raw, functionfs):
             raise ValueError('Unsupported descriptor type %#x' % kind)
         if ctypes.sizeof(cls) != size:
             raise ValueError('Unexpected descriptor size')
-        result.append(cls.from_buffer_copy(raw[:size]))
-        raw = raw[size:]
+        result.append(cls.from_buffer_copy(descriptor))
     return result
 
 
@@ -296,19 +420,76 @@ def make_gadget(session, udc, *, firmware_identity=True):
     import functionfs.gadget
 
     class LoaderFunction(functionfs.Function):
+        def getEndpointClass(self, is_in, descriptor):
+            if session.boot_mode == 'loader' or not is_in:
+                return super().getEndpointClass(is_in, descriptor)
+            number = descriptor.bEndpointAddress & 15
+
+            class FirmwareIN(functionfs.EndpointINFile):
+                pending = False
+
+                def onComplete(self, buffer_list, user_data, status):
+                    self.pending = False
+                    if status < 0:
+                        LOG.info('EP%i IN cancelled/error: %i (not ACKed in firmware)', number, status)
+                        return False
+                    if status != len(user_data):
+                        raise ValueError('Short Linux interrupt IN completion')
+                    if (not session.configured
+                            or self.pending_epoch != session.usb_epoch):
+                        LOG.info('EP%i completion superseded by USB disable/reset (not ACKed)', number)
+                        return False
+                    session.cpu.usb.complete_in(number, user_data)
+                    LOG.info('EP%i IN ACK %i bytes: %s', number, status, user_data.hex())
+                    return False
+
+                def onSubmitEAGAIN(self, buffer_list, user_data):
+                    self.pending = False  # Keep the firmware packet ready for retry.
+
+            return FirmwareIN
+
         def onEnable(self):
             if session.restart_pending:
                 return  # A reset supersedes any queued reconfiguration.
             super().onEnable()
             session.enable()
-            LOG.info('Configured; firmware class-request session ready')
+            LOG.info('Configured; firmware %s class-request session ready', session.phase)
 
         def onDisable(self):
+            session.configured = False
+            session.usb_epoch += 1
             session.host = None
             super().onDisable()
 
         def onSetup(self, request_type, request, value, index, length):
             handle_setup(session, self.ep0, request_type, request, value, index, length)
+
+        def pump(self):
+            if not session.configured or session.failed or session.boot_mode == 'loader':
+                return
+            session.advance_frame()
+            for descriptor in split_descriptors(session.config[9:]):
+                if descriptor[1] != 5:
+                    continue
+                address = descriptor[2]
+                endpoint = self.getEndpointByAddress(address)
+                if endpoint.pending:
+                    continue
+                try:
+                    packet = session.cpu.usb.peek_in(address & 15)
+                except EndpointNAK:
+                    continue
+                except EndpointStall:
+                    raise UnsupportedHardware('Firmware interrupt endpoint STALL needs Linux halt support')
+                endpoint.pending = True
+                endpoint.pending_epoch = session.usb_epoch
+                try:
+                    endpoint.submit([bytearray(packet)], user_data=packet)
+                except Exception:
+                    endpoint.pending = False
+                    raise
+                LOG.info('EP%i IN %s %i bytes: %s', address & 15,
+                         'queued' if endpoint.pending else 'deferred', len(packet), packet.hex())
 
     class FullSpeedFunctionFS(functionfs.gadget.ConfigFunctionFFS):
         def start(self, path):
@@ -319,8 +500,18 @@ def make_gadget(session, udc, *, firmware_identity=True):
 
     descriptors = descriptor_list(session.config[9:], functionfs)
     device = session.device
-    if firmware_identity and any(device[14:17]):
-        raise ValueError('Raw string identity supports only loaders with no device strings')
+    if firmware_identity:
+        # Configfs creates manufacturer/product/serial string IDs in this order.
+        # Reject other layouts instead of silently renumbering firmware strings.
+        if any(index not in (0, expected) for index, expected in zip(device[14:17], (1, 2, 3))):
+            raise UnsupportedHardware('Firmware device string indices cannot be represented by configfs')
+        lang_dict = {0x409: {
+            name: session.strings[index]
+            for name, index in zip(('manufacturer', 'product', 'serialnumber'), device[14:17])
+            if index
+        }} if any(device[14:17]) else {}
+    else:
+        lang_dict = {0x409: {'manufacturer': 'A4Tech Co., Ltd.', 'product': 'USB Device'}}
     return functionfs.gadget.Gadget(
         name='sn8-e80-lab',
         udc=udc,
@@ -329,10 +520,7 @@ def make_gadget(session, udc, *, firmware_identity=True):
         idVendor=unpack_from('<H', device, 8)[0],
         idProduct=unpack_from('<H', device, 10)[0],
         bcdDevice=unpack_from('<H', device, 12)[0],
-        lang_dict={} if firmware_identity else {0x409: {
-            'manufacturer': 'A4Tech Co., Ltd.',
-            'product': 'USB Device',
-        }},
+        lang_dict=lang_dict,
         config_list=[{
             'bmAttributes': session.config[7],
             # Configfs units are mA, USB descriptor units are 2mA.
@@ -384,12 +572,19 @@ def main():
             parser.exit(1, 'Normal firmware startup stopped before usable application USB. '
                         'See the named instruction/register above; no gadget was published.\n')
     vid, pid = unpack_from('<HH', session.device, 8)
-    print('Firmware bootloader %04x:%04x; flash is private/in-memory only' % (vid, pid),
+    print('Firmware %s %04x:%04x; flash is private/in-memory only' %
+          (session.phase, vid, pid),
           flush=True)
     if args.probe:
         print('Device:', session.device.hex())
         print('Config:', session.config.hex())
-        print('Report:', session.report.hex())
+        if session.boot_mode == 'loader':
+            print('Report:', session.report.hex())
+        else:
+            for interface, report in sorted(session.reports.items()):
+                print('Report interface %i:' % interface, report.hex())
+            for index, string in sorted(session.strings.items()):
+                print('String %i:' % index, repr(string))
         return
     if not args.udc:
         parser.error('--udc dummy_udc.N is required (no automatic UDC selection)')
@@ -407,24 +602,30 @@ def main():
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
     while not stopping:
+        vid, pid = unpack_from('<HH', session.device, 8)
         with make_gadget(session, args.udc, firmware_identity=args.firmware_identity) as gadget:
             with select.epoll() as poller:
                 handlers = {}
+                functions = []
                 for config_function in gadget._iterFunctions():
                     function = config_function.function
                     fd = function.eventfd.fileno()
                     poller.register(fd, select.EPOLLIN)
                     handlers[fd] = function.processEvents
-                LOG.info('Published firmware bootloader (%04x:%04x) on %s; '
-                         'match its dummy_hcd bus/device before SPICE redirection',
-                         vid, pid, args.udc)
+                    functions.append(function)
+                LOG.info('Published firmware %s (%04x:%04x) on %s; '
+                          'match its dummy_hcd bus/device before SPICE redirection',
+                          session.phase, vid, pid, args.udc)
                 LOG.info('Full-speed only; string identity: %s',
-                         'firmware (no device strings)' if args.firmware_identity else 'named override')
+                          'firmware' if args.firmware_identity else 'named override')
                 while not stopping and not session.restart_pending:
-                    for fd, _ in poller.poll(0.25):
+                    for fd, _ in poller.poll(0.25 if session.boot_mode == 'loader' else 0.001):
                         handlers[fd]()
                         if session.restart_pending:
                             break
+                    if not session.restart_pending:
+                        for function in functions:
+                            function.pump()
         # Context exit unbinds UDC and closes FunctionFS before CPU reset.
         if stopping or not session.restart_pending:
             break
@@ -432,8 +633,8 @@ def main():
         try:
             session.cold_restart()
         except (UnsupportedHardware, TimeoutError, ValueError, IndexError):
-            parser.exit(1, 'Application startup is not supported yet; '
-                        'see the logged PC/peripheral. No application PID was spoofed.\n')
+            parser.exit(1, 'Application reset/enumeration failed; '
+                        'see the logged PC/peripheral. No synthetic descriptors were published.\n')
     LOG.info('Gadget detached and cleaned up; private flash discarded')
 
 

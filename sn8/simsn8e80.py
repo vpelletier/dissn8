@@ -2,7 +2,8 @@
 
 Reference: SONiX SN8F22E80B family manual v1.9, sections 2, 5.7, 7, 11, 13, 14.
 Normal-mode CPU execution, USB EP0 and opt-in in-memory flash are supported.
-No clock-accurate timing, watchdog expiry or IRQ dispatch.
+Vectored IRQ entry/RETI and host-driven application USB are functional models.
+No clock-accurate timing or watchdog expiry.
 Unsupported registers/peripherals/operations fail, rather than act as RAM.
 """
 from dataclasses import dataclass
@@ -15,7 +16,7 @@ from .e80dis import disassemble as disassemble_e80
 
 
 class UnsupportedHardware(NotImplementedError):
-    """Execution reached hardware outside the audited bootloader subset."""
+    """Execution reached hardware outside the implemented functional subset."""
 
 
 class FlashPolicyError(UnsupportedHardware):
@@ -105,7 +106,16 @@ class EP0:
 
     def bus_reset(self):
         self._enabled(endpoint=False)
+        self.cpu.ram[REGISTERS['UDA']] &= 0x80
         self._event(REGISTERS['USTATUS1'], 0x02, 0x04)
+
+    def sof(self, frame):
+        self._enabled(endpoint=False)
+        if not 0 <= frame < 2048:
+            raise ValueError('Expected an 11-bit USB frame number')
+        self.cpu.ram[REGISTERS['UFRMNO_L']] = frame & 255
+        self.cpu.ram[REGISTERS['UFRMNO_H']] = frame >> 8
+        self._event(REGISTERS['USTATUS1'], 0x10, 0x20)
 
     def sendSETUP(self, request_type, request, value, index, length):
         self._enabled()
@@ -119,7 +129,22 @@ class EP0:
 
     def _check(self, endpoint, direction):
         if endpoint != 0:
-            raise UnsupportedHardware('Only USB EP0 transactions are modeled')
+            if not 1 <= endpoint <= 6:
+                raise ValueError('Expected USB endpoint 0..6')
+            self._enabled(endpoint=False)
+            cpu = self.cpu
+            bit = 1 << (endpoint - 1)
+            if cpu.UEPISO & bit:
+                raise UnsupportedHardware('Isochronous endpoint transactions are not modeled')
+            mode = cpu.read(0xd5 + 2 * endpoint)
+            if not mode & 0x80 or bool(cpu.UEPDIR & bit) != (direction == 'out'):
+                raise EndpointNAK
+            if mode & 0x40:
+                raise EndpointStall
+            if not mode & 0x20:
+                self._event(REGISTERS['EP_NAK'], bit, 0x08)
+                raise EndpointNAK
+            return
         self._enabled()
         cpu = self.cpu
         if cpu.UE0R & (0x40 | (0x08 if direction == 'in' else 0x10)):
@@ -128,6 +153,10 @@ class EP0:
             raise EndpointNAK
 
     def recv(self, endpoint):
+        if endpoint:
+            result = self.peek_in(endpoint)
+            self.complete_in(endpoint, result)
+            return result
         self._check(endpoint, 'in')
         cpu = self.cpu
         length = cpu.UE0R_C
@@ -139,6 +168,13 @@ class EP0:
         return result
 
     def send(self, endpoint, data):
+        if endpoint:
+            self._check(endpoint, 'out')
+            start = self._fifo(endpoint, len(data))
+            self.cpu.ram[start:start + len(data)] = data
+            self.cpu.ram[0xd6 + 2 * endpoint] = len(data)
+            self._ack(endpoint)
+            return
         self._check(endpoint, 'out')
         if len(data) > self.max_packet_size:
             raise ValueError('OUT packet exceeds EP0 FIFO')
@@ -147,6 +183,36 @@ class EP0:
         cpu.ram[REGISTERS['UE0R_C']] = len(data)
         cpu.ram[REGISTERS['UE0R']] &= ~0x20
         self._event(REGISTERS['USTATUS'], 0x01, 0x01)
+
+    def _fifo(self, endpoint, length):
+        start = 0x540 if endpoint == 1 else 0x500 + self.cpu.read(0xe7 + endpoint)
+        starts = [0x600, 0x540] + [
+            0x500 + self.cpu.read(0xe7 + index) for index in range(2, 7)]
+        end = min(address for address in starts if address > start)
+        if not 0 <= length <= 64 or start < 0x540 or start + length > end:
+            raise UnsupportedHardware('Endpoint packet exceeds its FIFO/full-speed bound')
+        return start
+
+    def peek_in(self, endpoint):
+        """Snapshot a ready packet; do not ACK until the Linux transfer completes."""
+        if not 1 <= endpoint <= 6:
+            raise ValueError('Expected a nonzero endpoint 1..6')
+        self._check(endpoint, 'in')
+        length = self.cpu.read(0xd6 + 2 * endpoint)
+        start = self._fifo(endpoint, length)
+        return bytes(self.cpu.read(start + offset) for offset in range(length))
+
+    def complete_in(self, endpoint, expected):
+        # A single outstanding transfer per endpoint is permitted by the bridge.
+        if self.peek_in(endpoint) != expected:
+            raise UnsupportedHardware('Firmware changed an outstanding endpoint packet')
+        self._ack(endpoint)
+
+    def _ack(self, endpoint):
+        self.cpu.ram[0xd5 + 2 * endpoint] &= ~0x20
+        bit = 1 << (endpoint - 1)
+        self.cpu.ram[REGISTERS['UTOGGLE']] ^= bit
+        self._event(REGISTERS['EP_ACK'], bit, 0x10)
 
 
 class SN8F22E80B(SN8):
@@ -187,6 +253,7 @@ class SN8F22E80B(SN8):
         self._stkp_underflow = False
         self._stack_depth = 0
         self.last_instruction_pc = None
+        self._irq_context = None
         self._tc1_phase = 0
         # Undefined RAM/working-register power-on values remain undefined.
         self.ram[:] = [None] * len(self.ram)
@@ -302,8 +369,8 @@ class SN8F22E80B(SN8):
 
     def read(self, address):
         self._check_address(address)
-        if address in (REGISTERS['UFRMNO_L'], REGISTERS['UFRMNO_H'], REGISTERS['UPID']):
-            raise UnsupportedHardware('USB frame/pin state is not implemented')
+        if address == REGISTERS['UPID']:
+            raise UnsupportedHardware('USB pin state is not implemented')
         if address in GPIO_DATA_PORT:
             value = self._read_gpio(address)
         elif address in (0x90, 0x91):
@@ -331,7 +398,7 @@ class SN8F22E80B(SN8):
             self._flashCommand(value)
             return
         if address in (REGISTERS['UFRMNO_L'], REGISTERS['UFRMNO_H'], REGISTERS['UPID']):
-            raise UnsupportedHardware('USB frame/pin state is not implemented')
+            raise UnsupportedHardware('Write to read-only USB frame/pin register')
         if address == REGISTERS['OSCM'] and value:
             raise UnsupportedHardware('Clock/power-mode changes are not implemented')
         if address == REGISTERS['TC1M']:
@@ -438,12 +505,18 @@ class SN8F22E80B(SN8):
         # Nominal progress for diagnostics, not a validated chip clock model.
         self.run_time = self.cycle_count / 16000
         self._tick_tc1()
-        if self.FGIE and (self.INTRQ0 & self.INTEN0 or self.INTRQ1 & self.INTEN1):
-            raise UnsupportedHardware('E80B interrupt dispatch is not yet implemented')
 
     def step(self):
+        # Dispatch only between whole instructions, never inside a multi-tic
+        # jump/call/return. The IRQ is acknowledged by firmware, not by entry.
+        if self.FGIE and self.interrupt():
+            return
         self.last_instruction_pc = self.pc
         instruction = self.flash[self.pc]
+        if instruction & 0xff00 == 0x3f00:  # RETLW: RET plus literal into ACC.
+            self.A = instruction & 0xff
+            self.ret()
+            return
         if instruction & 0xff00 in (0x3900, 0x3a00, 0x3b00, 0x3e00):
             address = self.bankify(instruction & 0xff)
             inplace = instruction & 0xff00 in (0x3a00, 0x3e00)
@@ -504,7 +577,37 @@ class SN8F22E80B(SN8):
         raise UnsupportedHardware('E80B sleep/wake is not implemented')
 
     def interrupt(self):
-        raise UnsupportedHardware('E80B interrupt dispatch is not yet implemented')
+        if not self.FGIE:
+            return False
+        pending0 = self.INTRQ0 & self.INTEN0
+        pending1 = self.INTRQ1 & self.INTEN1
+        if not (pending0 or pending1):
+            return False
+        if self._irq_context is not None:
+            raise UnsupportedHardware('Nested E80B interrupts are not implemented')
+        if pending0:
+            vector = 8 + (pending0 & -pending0).bit_length() - 1
+        elif pending1 & 0x7f:
+            vector = 0x10 + (pending1 & -pending1).bit_length() - 1
+        else:
+            raise UnsupportedHardware('Reserved INTRQ1.7 interrupt')
+        # Manual 2.2.2: ACC and 80..8f are hardware-saved. Preserve even
+        # undefined values without reading them as initialized RAM.
+        if self._stack_depth == 8:
+            raise UnsupportedHardware('Hardware return stack overflow')
+        self._irq_context = self.A, self.ram[0x80:0x90].copy()
+        self.FGIE = 0
+        self._call(vector)
+        return True
+
+    def reti(self):
+        if self._irq_context is None:
+            raise UnsupportedHardware('RETI without an active E80B interrupt')
+        self.ret()
+        self.A, working = self._irq_context
+        self.ram[0x80:0x90] = working
+        self._irq_context = None
+        self.FGIE = 1
 
     def _reloadCodeOptions(self):
         raise UnsupportedHardware('E80B code-option clock decoding is not implemented')
@@ -583,6 +686,21 @@ class BootloaderHost:
             raise ValueError('Expected empty USB status packet')
         if finish:
             self._finish()
+
+
+class ApplicationHost(BootloaderHost):
+    """Interrupt-driven EP0 host, with no firmware-specific idle PC."""
+
+    def _finish(self):
+        while self.cpu.FUSBIRQ or self.cpu._irq_context is not None:
+            self._step()
+
+    def reset(self):
+        self._remaining = self.max_steps
+        self.cpu.usb.bus_reset()
+        self._finish()
+        while not self.cpu.UE0R & 0x80:
+            self._step()
 
 
 for _name, _address in REGISTERS.items():

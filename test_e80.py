@@ -178,12 +178,16 @@ class E80BTest(unittest.TestCase):
         with self.assertRaises(UnsupportedHardware):
             cpu.call(0)
 
-    def test_unimplemented_interrupts_fail(self):
+    def test_usb_interrupt_dispatches_between_instructions(self):
         cpu = cpu_for()
         cpu.FGIE = 1
         cpu.INTEN0 = cpu.INTRQ0 = 0x10
-        with self.assertRaises(UnsupportedHardware):
-            cpu.tic()
+        cpu.tic()
+        self.assertEqual(cpu.pc, 0)
+        cpu.step()
+        self.assertEqual(cpu.pc, 0x0c)
+        self.assertEqual(cpu.INTRQ0, 0x10)
+        self.assertFalse(cpu.FGIE)
 
     def test_out_of_range_movc_fails_instead_of_guessing_wrap(self):
         cpu = cpu_for()
@@ -258,8 +262,8 @@ class EP0Test(unittest.TestCase):
         self.assertTrue(cpu.FEP0SETUP)
         self.assertFalse(cpu.FUSBIRQ)
 
-    def test_unmodeled_endpoint_fails(self):
-        with self.assertRaises(UnsupportedHardware):
+    def test_disabled_endpoint_naks(self):
+        with self.assertRaises(EndpointNAK):
             self.cpu.usb.recv(1)
 
     def test_fifo_size_checks(self):

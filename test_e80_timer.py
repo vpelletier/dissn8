@@ -91,15 +91,17 @@ class TC1Test(unittest.TestCase):
         self.assertEqual(cpu.TC1C, 255)
         self.assertEqual(cpu.INTRQ1 & 4, 4)
 
-    def test_enabled_irq_still_fails_explicitly_at_overflow(self):
+    def test_enabled_timer_irq_dispatches_at_next_instruction_boundary(self):
         cpu = cpu_for()
         cpu.TC1C = 255
         cpu.TC1M = 0xf0
         cpu.INTEN1 = 4
         cpu.FGIE = 1
-        with self.assertRaisesRegex(UnsupportedHardware, 'interrupt dispatch'):
-            cpu.tic()
+        cpu.tic()
         self.assertEqual(cpu.INTRQ1 & 4, 4)
+        self.assertEqual(cpu.pc, 0)
+        cpu.step()
+        self.assertEqual(cpu.pc, 0x12)
 
     def test_pwm_enable_rejected_without_corrupting_mode(self):
         cpu = cpu_for()
