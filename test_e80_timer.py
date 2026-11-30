@@ -1,0 +1,149 @@
+"""TC1 basic timer: manual 8.5, measured in instruction cycles, not wall time."""
+import unittest
+
+from sn8.simsn8e80 import UnsupportedHardware
+from test_e80 import cpu_for
+
+
+class TC1Test(unittest.TestCase):
+    def test_reset_and_disabled_count(self):
+        cpu = cpu_for()
+        self.assertEqual((cpu.TC1M, cpu.TC1C, cpu.TC1D), (0, 0, 0))
+        self.assertEqual(cpu.ram[0xbe], 0)
+        cpu.TC1C = 0x7d
+        for _ in range(256):
+            cpu.tic()
+        self.assertEqual(cpu.TC1C, 0x7d)
+        self.assertEqual(cpu.INTRQ1, 0)
+
+    def test_all_cpu_prescalers(self):
+        for rate in range(8):
+            with self.subTest(rate=rate):
+                cpu = cpu_for()
+                cpu.TC1M = 0x80 | rate << 4
+                divisor = 128 >> rate
+                for _ in range(divisor - 1):
+                    cpu.tic()
+                self.assertEqual(cpu.TC1C, 0)
+                cpu.tic()
+                self.assertEqual(cpu.TC1C, 1)
+
+    def test_all_high_clock_dividers_and_prescalers(self):
+        for divider in (1, 2, 4, 8):
+            for rate in range(8):
+                with self.subTest(divider=divider, rate=rate):
+                    cpu = cpu_for(high_clock_divider=divider)
+                    cpu.TC1M = 0x84 | rate << 4
+                    for cycle in range(1, 17):
+                        cpu.tic()
+                        self.assertEqual(cpu.TC1C, cycle * divider // (128 >> rate))
+
+    def test_high_clock_requires_explicit_ratio_before_enable(self):
+        cpu = cpu_for()
+        cpu.TC1M = 0x24  # Configuration is allowed while disabled.
+        with self.assertRaisesRegex(UnsupportedHardware, '--high-clock-divider'):
+            cpu.TC1M = 0xa4
+        self.assertEqual(cpu.TC1M, 0x24)
+        cpu.tic()
+        self.assertEqual(cpu.TC1C, 0)
+
+    def test_invalid_clock_configuration(self):
+        for divider in (0, 3, 16):
+            with self.subTest(divider=divider):
+                with self.assertRaisesRegex(ValueError, 'high_clock_divider'):
+                    cpu_for(high_clock_divider=divider)
+
+    def test_reload_and_sticky_irq_independent_of_interrupt_enable(self):
+        cpu = cpu_for()
+        cpu.TC1C = 254
+        cpu.TC1R = 0x7d
+        cpu.TC1M = 0xf0
+        cpu.INTRQ1 = 0x20
+        cpu.tic()
+        self.assertEqual((cpu.TC1C, cpu.INTRQ1), (255, 0x20))
+        cpu.tic()
+        self.assertEqual((cpu.TC1C, cpu.INTRQ1), (0x7d, 0x24))
+        cpu.tic()
+        self.assertEqual((cpu.TC1C, cpu.INTRQ1), (0x7e, 0x24))
+        cpu.INTRQ1 = 0x20
+        cpu.tic()
+        self.assertEqual(cpu.INTRQ1, 0x20)
+
+    def test_reload_write_only_and_buffered_until_overflow(self):
+        cpu = cpu_for()
+        cpu.TC1C = 254
+        cpu.TC1R = 10
+        cpu.TC1M = 0xf0
+        cpu.tic()
+        cpu.TC1R = 20
+        self.assertEqual(cpu.TC1C, 255)
+        with self.assertRaisesRegex(UnsupportedHardware, 'write-only'):
+            cpu.read(0xbe)
+        cpu.tic()
+        self.assertEqual(cpu.TC1C, 20)
+
+    def test_multiple_overflows_in_one_cpu_cycle(self):
+        cpu = cpu_for(high_clock_divider=8)
+        cpu.TC1C = 255
+        cpu.TC1R = 254
+        cpu.TC1M = 0xf4
+        cpu.tic()
+        self.assertEqual(cpu.TC1C, 255)
+        self.assertEqual(cpu.INTRQ1 & 4, 4)
+
+    def test_enabled_irq_still_fails_explicitly_at_overflow(self):
+        cpu = cpu_for()
+        cpu.TC1C = 255
+        cpu.TC1M = 0xf0
+        cpu.INTEN1 = 4
+        cpu.FGIE = 1
+        with self.assertRaisesRegex(UnsupportedHardware, 'interrupt dispatch'):
+            cpu.tic()
+        self.assertEqual(cpu.INTRQ1 & 4, 4)
+
+    def test_pwm_enable_rejected_without_corrupting_mode(self):
+        cpu = cpu_for()
+        cpu.TC1D = 128
+        cpu.TC1M = 3
+        for mode in (0x81, 0x83):
+            with self.assertRaisesRegex(UnsupportedHardware, 'TC1 PWM'):
+                cpu.TC1M = mode
+            self.assertEqual(cpu.TC1M, 3)
+
+    def test_disable_reset_and_counter_write_clear_functional_phase(self):
+        cpu = cpu_for(high_clock_divider=4)
+        cpu.TC1M = 0xe0  # Fcpu/2
+        cpu.tic()
+        cpu.TC1C = 100
+        cpu.tic()
+        self.assertEqual(cpu.TC1C, 100)
+        cpu.tic()
+        self.assertEqual(cpu.TC1C, 101)
+        cpu.TC1M = 0x60
+        cpu.tic()
+        cpu.tic()
+        self.assertEqual(cpu.TC1C, 101)
+        cpu.TC1M = 0xe0
+        cpu.tic()
+        cpu.reset()
+        self.assertEqual(cpu._tc1_phase, 0)
+        self.assertEqual(cpu.high_clock_divider, 4)
+        self.assertEqual((cpu.TC1M, cpu.TC1C, cpu.ram[0xbe], cpu.TC1D), (0, 0, 0, 0))
+
+    def test_reserved_mode_bit_masked(self):
+        cpu = cpu_for()
+        cpu.TC1M = 8
+        self.assertEqual(cpu.TC1M, 0)
+
+    def test_real_instruction_cycles_drive_timer(self):
+        cpu = cpu_for()
+        cpu.flash[:3] = [0x0000, 0x8002, 0x0000]  # NOP, two-cycle JMP, NOP.
+        cpu.TC1M = 0xf0
+        cpu.step()
+        self.assertEqual(cpu.TC1C, 1)
+        cpu.step()
+        self.assertEqual(cpu.TC1C, 3)
+
+
+if __name__ == '__main__':
+    unittest.main()

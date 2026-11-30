@@ -381,16 +381,19 @@ class WorkshopCaptureTest(unittest.TestCase):
         assumptions = [parse_gpio_input(text) for text in
                        ('P0.0=1', 'P0.3=1', 'P2.0=1', 'P5.4=1', 'P5.5=1')]
         with self.assertLogs('e80-gadget') as logs:
-            session = self.session(emulate_flash=True, gpio_inputs=assumptions)
+            session = self.session(emulate_flash=True, gpio_inputs=assumptions,
+                                   high_clock_divider=4)
             session.cpu.flash[0x100] = 0xa4a4
             original = session.cpu.flash.copy()
             session.request(0x21, 9, 0x307, 0, 64, bytes([7]) + bytes(63))
-            with self.assertRaisesRegex(UnsupportedHardware, 'register 0xbc'):
+            with self.assertRaisesRegex(UnsupportedHardware, 'Application USB attached'):
                 session.cold_restart()
         self.assertIn('not established by USB capture', '\n'.join(logs.output))
         self.assertEqual(session.cpu.flash, original)
         self.assertEqual(session.cpu._gpio_inputs[0][1] & 9, 9)
         self.assertEqual(session.cpu._gpio_inputs[5][1] & 0x30, 0x30)
+        self.assertEqual(session.cpu.high_clock_divider, 4)
+        self.assertEqual(session.cpu.TC1M, 0xa4)
 
     def test_normal_boot_preserves_original_marker_and_runs_application(self):
         from boot_probe import load
@@ -409,18 +412,35 @@ class WorkshopCaptureTest(unittest.TestCase):
         with self.assertRaises(EndpointStall):
             session.request(0x81, 6, 0x2200, 0, 24)
 
-    def test_normal_boot_with_lab_inputs_reaches_named_timer_blocker(self):
+    def test_normal_boot_with_lab_inputs_and_clock_reaches_application_usb(self):
         from boot_probe import load
         assumptions = [parse_gpio_input(text) for text in
                        ('P0.0=1', 'P0.3=1', 'P2.0=1', 'P5.4=1', 'P5.5=1')]
         flash = load(Path(os.environ['SN8_USB_DUMP']))
-        session = LoaderSession(flash, boot_mode='normal', gpio_inputs=assumptions)
+        session = LoaderSession(flash, boot_mode='normal', gpio_inputs=assumptions,
+                                high_clock_divider=4)
         with self.assertLogs('e80-gadget'):
-            with self.assertRaisesRegex(UnsupportedHardware, r'register 0xbc \(TC1M\)'):
+            with self.assertRaisesRegex(UnsupportedHardware, 'Application USB attached'):
                 session.boot_normal()
         self.assertEqual(session.cpu.flash, flash)
         self.assertEqual(session.phase, 'application-starting')
         self.assertEqual(session.cpu.flash_operations, [])
+        self.assertEqual(session.cpu.TC1M, 0xa4)
+        self.assertEqual(session.cpu.ram[0xbe], 0x7d)
+        self.assertTrue(session.cpu.FUDE)
+        self.assertEqual(session.cpu.UCFG & 0x31, 0x31)
+        self.assertIsNone(session.device)
+
+    def test_normal_boot_without_clock_ratio_fails_at_timer_enable(self):
+        from boot_probe import load
+        assumptions = [parse_gpio_input(text) for text in
+                       ('P0.0=1', 'P0.3=1', 'P2.0=1', 'P5.4=1', 'P5.5=1')]
+        session = LoaderSession(load(Path(os.environ['SN8_USB_DUMP'])),
+                                boot_mode='normal', gpio_inputs=assumptions)
+        with self.assertLogs('e80-gadget'):
+            with self.assertRaisesRegex(UnsupportedHardware, '--high-clock-divider'):
+                session.boot_normal()
+        self.assertEqual(session.cpu.TC1M, 0x24)
 
     def test_normal_boot_invalid_marker_naturally_selects_recovery(self):
         from boot_probe import load

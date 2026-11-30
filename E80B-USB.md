@@ -98,18 +98,20 @@ To debug normal startup offline, without root or a mounted gadget:
 
 ```sh
 python e80_usb_gadget.py ../a4tech-bloody-secret/memdumps/J95_memdump.txt \
-  --boot-mode normal --probe \
+  --boot-mode normal --probe --high-clock-divider 4 \
   --gpio-input P0.0=1 --gpio-input P0.3=1 --gpio-input P2.0=1 \
   --gpio-input P5.4=1 --gpio-input P5.5=1
 ```
 
-The GPIO levels are **explicit lab assumptions, not measured hardware**.
-This reaches `TC1M (0xBC)` directly in the original application, without
-replaying/programming firmware. Without those assumptions it stops on unknown
-board inputs. `--emulate-flash` is not necessary for this startup test.
+The GPIO levels and High_Fcpu=Fhosc/4 are **explicit lab assumptions, not measured
+hardware or decoded code options**. This executes past TC1 timer setup and
+reaches the startup instruction limit in the application loop, with USB
+attachment configured but EP0 still disabled. Without GPIO assumptions it stops
+on unknown board inputs; without a clock divider it stops when enabling the
+Fhosc timer. `--emulate-flash` is not necessary for this startup test.
 
 **Normal startup is selectable, but usable normal-mode USB is not implemented.**
-The current command exits with status 1 at the unsupported peripheral, before
+The current command exits with status 1 with an application USB/IRQ-host diagnostic, before
 publishing any gadget. It does not use captured/static application descriptors
 to pretend that the firmware completed startup. The same `--boot-mode normal`
 option is accepted alongside `--udc`, but cannot yet create a normal mouse.
@@ -236,17 +238,18 @@ Use the offline replay first. Append these options to its `--restart-probe` comm
 
 ```sh
 --gpio-input P0.0=1 --gpio-input P0.3=1 --gpio-input P2.0=1 \
---gpio-input P5.4=1 --gpio-input P5.5=1
+--gpio-input P5.4=1 --gpio-input P5.5=1 --high-clock-divider 4
 ```
 
-These are **declared lab inputs, not measured mouse wiring**. They get the
-captured updated image past GPIO startup to unmodeled **TC1M (00BC)** at PC
-**0851**; application USB is still not ready. Without overrides, unknown inputs
+These are **declared lab inputs/clock configuration, not measured hardware**.
+They get the captured updated image past GPIO and TC1 startup; application USB
+hosting is still not implemented (EP0 remains disabled at the instruction
+limit). Without overrides, unknown inputs
 remain errors rather than silently becoming high or low.
 
 The same options are accepted by `e80_usb_gadget.py` alongside
 `--udc dummy_udc.0 --emulate-flash`. Do not repeat live flashing merely to
-rediscover the timer blocker: offline replay is sufficient for the next work.
+rediscover the application-host blocker: offline replay is sufficient for the next work.
 For hardware-faithful pin values we need board routing/pull-resistor evidence or
 electrical measurements, not another USB capture.
 

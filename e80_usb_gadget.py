@@ -38,10 +38,17 @@ def parse_gpio_input(text):
 class LoaderSession:
     """One private flash instance; transport faults latch until reconnect."""
 
-    def __init__(self, flash, *, emulate_flash=False, gpio_inputs=(), boot_mode='loader'):
+    def __init__(self, flash, *, emulate_flash=False, gpio_inputs=(), boot_mode='loader',
+                 high_clock_divider=None):
         if boot_mode not in ('loader', 'normal'):
             raise ValueError('Expected boot_mode loader or normal')
         self.boot_mode = boot_mode
+        if high_clock_divider is not None and high_clock_divider not in (1, 2, 4, 8):
+            raise ValueError('Expected high_clock_divider 1, 2, 4, 8 or None')
+        self.high_clock_divider = high_clock_divider
+        if high_clock_divider is not None:
+            LOG.warning('Explicit simulated High_Fcpu=Fhosc/%i '
+                        '(code-option encoding not established)', high_clock_divider)
         self.initial_gpio_inputs = {}
         for port, pin, value in gpio_inputs:
             # Validate API callers as strictly as the CLI.
@@ -75,7 +82,8 @@ class LoaderSession:
         if self.boot_mode != 'normal' or self.cpu is not None:
             raise ValueError('Normal boot requires a fresh normal-mode session')
         self.cpu = SN8F22E80B(BytesIO(pack('<16384H', *self.flash)),
-                             emulate_flash=self.emulate_flash)
+                             emulate_flash=self.emulate_flash,
+                             high_clock_divider=self.high_clock_divider)
         self._apply_initial_inputs()
         LOG.info('Normal boot from reset vector; ROM 0100 marker %04x left unchanged',
                  self.flash[0x100])
@@ -100,7 +108,8 @@ class LoaderSession:
         self.restart_pending = False
         self.host = None
         self.cpu = SN8F22E80B(BytesIO(pack('<16384H', *self.flash)),
-                             emulate_flash=self.emulate_flash)
+                             emulate_flash=self.emulate_flash,
+                             high_clock_divider=self.high_clock_divider)
         self.cpu._gpio_inputs = board_inputs
 
         self._run_reset(max_steps)
@@ -120,6 +129,12 @@ class LoaderSession:
                     raise UnsupportedHardware(
                         'Application EP0 enabled, but application USB/IRQ host is not implemented')
                 self.cpu.step()
+            if (self.phase == 'application-starting' and self.cpu.FUDE
+                    and self.cpu.UCFG & 0x31 == 0x31):
+                raise UnsupportedHardware(
+                    'Application USB attached at startup instruction limit; '
+                    'application bus-reset/IRQ host is not implemented '
+                    '(EP0 enabled=%s)' % bool(self.cpu.UE0R & 0x80))
             raise TimeoutError('Reset/startup instruction limit at PC %#04x' % self.cpu.pc)
         except (UnsupportedHardware, TimeoutError, ValueError, IndexError):
             self.failed = True
@@ -146,6 +161,7 @@ class LoaderSession:
         # application/restart lifecycle is deliberately NOT emulated here.
         self.flash[0x100] &= 0xff00
         self.cpu, _ = boot(self.flash, 0x26, emulate_flash=self.emulate_flash)
+        self.cpu.high_clock_divider = self.high_clock_divider
         if board_inputs is not None:
             self.cpu._gpio_inputs = board_inputs
         else:
@@ -342,6 +358,8 @@ def main():
                         help='Offline descriptors/startup probe; no root/FunctionFS needed')
     parser.add_argument('--boot-mode', choices=('loader', 'normal'), default='loader',
                         help='Force recovery in private flash, or boot unmodified flash normally')
+    parser.add_argument('--high-clock-divider', type=int, choices=(1, 2, 4, 8),
+                        help='Explicit High_Fcpu=Fhosc/N assumption; required for Fhosc timers')
     parser.add_argument('--gpio-input', action='append', type=parse_gpio_input, default=[],
                         metavar='P0.0=1',
                         help='Explicit static external GPIO drive (repeatable; unverified board assumption)')
@@ -355,7 +373,8 @@ def main():
     logging.basicConfig(level=logging.INFO, format='%(levelname)s %(message)s')
     try:
         session = LoaderSession(load(args.dump), emulate_flash=args.emulate_flash,
-                                gpio_inputs=args.gpio_input, boot_mode=args.boot_mode)
+                                gpio_inputs=args.gpio_input, boot_mode=args.boot_mode,
+                                high_clock_divider=args.high_clock_divider)
     except ValueError as exc:
         parser.error(str(exc))
     if args.boot_mode == 'normal':

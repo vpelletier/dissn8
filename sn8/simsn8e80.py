@@ -43,6 +43,7 @@ REGISTERS = {
     'P0M': 0xa0, 'P1M': 0xa1, 'P2M': 0xa2, 'P4M': 0xa3, 'P5M': 0xa4,
     'P0': 0xa5, 'P1': 0xa6, 'P2': 0xa7, 'P4': 0xa8, 'P5': 0xa9,
     'P0UR': 0xaa, 'P1UR': 0xab, 'P2UR': 0xac, 'P4UR': 0xad, 'P5UR': 0xae,
+    'TC1M': 0xbc, 'TC1C': 0xbd, 'TC1R': 0xbe, 'TC1D': 0xbf,
     'PECMD': 0xaf, 'UDA': 0xcc, 'USTATUS': 0xcd, 'USTATUS1': 0xce,
     'USB_INT_EN': 0xcf, 'EP_ACK': 0xd0, 'EP_NAK': 0xd1,
     'UCFG': 0xd2, 'UEPDIR': 0xd3, 'UEPISO': 0xd4,
@@ -150,7 +151,12 @@ class EP0:
 
 class SN8F22E80B(SN8):
     """Bootloader-focused family target, not an exact package identification."""
-    def __init__(self, flash_file, *, emulate_flash=False):
+    def __init__(self, flash_file, *, emulate_flash=False, high_clock_divider=None):
+        if high_clock_divider is not None and high_clock_divider not in (1, 2, 4, 8):
+            raise ValueError('Expected high_clock_divider 1, 2, 4, 8 or None')
+        # Manual 2.5.1: Fcpu = Fhosc / High_Fcpu code option. Its flash
+        # encoding is not yet known; never infer it from a timer's desired rate.
+        self.high_clock_divider = high_clock_divider
         data = flash_file.read()
         if len(data) != 0x8000:
             raise ValueError('E80B requires a raw 32768-byte flash image')
@@ -181,6 +187,7 @@ class SN8F22E80B(SN8):
         self._stkp_underflow = False
         self._stack_depth = 0
         self.last_instruction_pc = None
+        self._tc1_phase = 0
         # Undefined RAM/working-register power-on values remain undefined.
         self.ram[:] = [None] * len(self.ram)
         for address in set(REGISTERS.values()):
@@ -301,7 +308,7 @@ class SN8F22E80B(SN8):
             value = self._read_gpio(address)
         elif address in (0x90, 0x91):
             value = self.read(self._indirect(address))
-        elif address in (REGISTERS['PECMD'], REGISTERS['WDTR']):
+        elif address in (REGISTERS['PECMD'], REGISTERS['WDTR'], REGISTERS['TC1R']):
             raise UnsupportedHardware('Read from write-only register %#x' % address)
         else:
             value = self.ram[address]
@@ -327,6 +334,23 @@ class SN8F22E80B(SN8):
             raise UnsupportedHardware('USB frame/pin state is not implemented')
         if address == REGISTERS['OSCM'] and value:
             raise UnsupportedHardware('Clock/power-mode changes are not implemented')
+        if address == REGISTERS['TC1M']:
+            # 8.5.2 and the section 2 bit map define CKS0 at bit 2.
+            # The 8.5.3 detailed table erroneously prints "-" in that column.
+            value &= 0xf7
+            if value & 0x80:
+                if value & 1:
+                    raise UnsupportedHardware('TC1 PWM output is not implemented')
+                if value & 4 and self.high_clock_divider is None:
+                    raise UnsupportedHardware(
+                        'TC1 Fhosc clock requires an explicit high_clock_divider '
+                        '(CLI: --high-clock-divider 1|2|4|8); code-option decoding '
+                        'is not implemented')
+            # Functional cycle model: configuration/count writes start a fresh
+            # prescaler interval. Subcycle write-edge timing is not established.
+            self._tc1_phase = 0
+        if address == REGISTERS['TC1C']:
+            self._tc1_phase = 0
         if address == REGISTERS['WDTR']:
             if value != 0x5a:
                 raise UnsupportedHardware('Unexpected watchdog write')
@@ -390,10 +414,30 @@ class SN8F22E80B(SN8):
         self.flash[address:address + len(words)] = words
         self.flash_operations.append(operation)
 
+    def _tick_tc1(self):
+        """Manual 8.5: basic up timer, always-auto-reload, sticky TC1IRQ.
+
+        One tic is one Fcpu cycle. No PWM pins, green mode or IRQ dispatch.
+        TC1R writes affect the counter only at overflow, not immediately.
+        """
+        mode = self.ram[REGISTERS['TC1M']]
+        if not mode & 0x80:
+            return
+        clocks = self.high_clock_divider if mode & 4 else 1
+        divisor = 128 >> ((mode >> 4) & 7)
+        ticks, self._tc1_phase = divmod(self._tc1_phase + clocks, divisor)
+        for _ in range(ticks):
+            count = self.ram[REGISTERS['TC1C']] + 1
+            if count == 256:
+                count = self.ram[REGISTERS['TC1R']]
+                self.ram[REGISTERS['INTRQ1']] |= 4
+            self.ram[REGISTERS['TC1C']] = count
+
     def tic(self):
         self.cycle_count += 1
         # Nominal progress for diagnostics, not a validated chip clock model.
         self.run_time = self.cycle_count / 16000
+        self._tick_tc1()
         if self.FGIE and (self.INTRQ0 & self.INTEN0 or self.INTRQ1 & self.INTEN1):
             raise UnsupportedHardware('E80B interrupt dispatch is not yet implemented')
 

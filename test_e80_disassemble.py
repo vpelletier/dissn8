@@ -65,9 +65,9 @@ class E80DisassemblyTest(unittest.TestCase):
 
     def test_named_metadata_is_not_hardware_implementation(self):
         cpu = cpu_for()
-        self.assertEqual(SFR_NAMES[0xbc], 'TC1M')
-        with self.assertRaisesRegex(UnsupportedHardware, r'register 0xbc \(TC1M\)'):
-            cpu.write(0xbc, 0)
+        self.assertEqual(SFR_NAMES[0xb8], 'TC0M')
+        with self.assertRaisesRegex(UnsupportedHardware, r'register 0xb8 \(TC0M\)'):
+            cpu.write(0xb8, 0)
 
     def test_implemented_register_names_agree(self):
         for name, address in REGISTERS.items():

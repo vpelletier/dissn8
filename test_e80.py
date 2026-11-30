@@ -14,10 +14,11 @@ from sn8.simsn8e80 import (
 from test_boot_probe import image
 
 
-def cpu_for(flash=None, *, emulate_flash=False):
+def cpu_for(flash=None, *, emulate_flash=False, high_clock_divider=None):
     return SN8F22E80B(
         BytesIO(pack('<16384H', *(image() if flash is None else flash))),
         emulate_flash=emulate_flash,
+        high_clock_divider=high_clock_divider,
     )
 
 
