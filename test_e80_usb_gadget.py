@@ -16,6 +16,10 @@ from sn8.simsn8e80 import UnsupportedHardware
 
 
 class GPIOInputOptionTest(unittest.TestCase):
+    def test_unknown_boot_mode_rejected_before_loading_firmware(self):
+        with self.assertRaisesRegex(ValueError, 'boot_mode'):
+            LoaderSession([], boot_mode='pretend-app')
+
     def test_pin_assignment_parser(self):
         self.assertEqual(parse_gpio_input('P0.0=1'), (0, 0, 1))
         self.assertEqual(parse_gpio_input('P2.0=0'), (2, 0, 0))
@@ -387,6 +391,48 @@ class WorkshopCaptureTest(unittest.TestCase):
         self.assertEqual(session.cpu.flash, original)
         self.assertEqual(session.cpu._gpio_inputs[0][1] & 9, 9)
         self.assertEqual(session.cpu._gpio_inputs[5][1] & 0x30, 0x30)
+
+    def test_normal_boot_preserves_original_marker_and_runs_application(self):
+        from boot_probe import load
+        flash = load(Path(os.environ['SN8_USB_DUMP']))
+        session = LoaderSession(flash, boot_mode='normal')
+        self.assertEqual(session.flash, flash)
+        self.assertIsNone(session.device)
+        with self.assertLogs('e80-gadget') as logs:
+            with self.assertRaisesRegex(UnsupportedHardware, 'GPIO P0 input mask 0x01'):
+                session.boot_normal()
+        self.assertIn('last instruction 1b6e: B0BTS1 P0.0', '\n'.join(logs.output))
+        self.assertEqual(session.phase, 'application-starting')
+        self.assertEqual(session.cpu.flash, flash)
+        self.assertEqual(session.cpu.flash[0x100], 0xa4a4)
+        self.assertFalse(session.restart_pending)
+        with self.assertRaises(EndpointStall):
+            session.request(0x81, 6, 0x2200, 0, 24)
+
+    def test_normal_boot_with_lab_inputs_reaches_named_timer_blocker(self):
+        from boot_probe import load
+        assumptions = [parse_gpio_input(text) for text in
+                       ('P0.0=1', 'P0.3=1', 'P2.0=1', 'P5.4=1', 'P5.5=1')]
+        flash = load(Path(os.environ['SN8_USB_DUMP']))
+        session = LoaderSession(flash, boot_mode='normal', gpio_inputs=assumptions)
+        with self.assertLogs('e80-gadget'):
+            with self.assertRaisesRegex(UnsupportedHardware, r'register 0xbc \(TC1M\)'):
+                session.boot_normal()
+        self.assertEqual(session.cpu.flash, flash)
+        self.assertEqual(session.phase, 'application-starting')
+        self.assertEqual(session.cpu.flash_operations, [])
+
+    def test_normal_boot_invalid_marker_naturally_selects_recovery(self):
+        from boot_probe import load
+        flash = load(Path(os.environ['SN8_USB_DUMP']))
+        flash[0x100] &= 0xff00
+        session = LoaderSession(flash, boot_mode='normal')
+        session.boot_normal()
+        self.assertEqual(session.cpu.flash, flash)
+        self.assertEqual(session.flash, flash)
+        self.assertEqual(session.boot_mode, 'loader')
+        self.assertEqual(session.phase, 'loader')
+        self.assertEqual(session.device[8:12], bytes.fromhex('da0922d0'))
 
 
 if __name__ == '__main__':

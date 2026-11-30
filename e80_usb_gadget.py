@@ -38,7 +38,10 @@ def parse_gpio_input(text):
 class LoaderSession:
     """One private flash instance; transport faults latch until reconnect."""
 
-    def __init__(self, flash, *, emulate_flash=False, gpio_inputs=()):
+    def __init__(self, flash, *, emulate_flash=False, gpio_inputs=(), boot_mode='loader'):
+        if boot_mode not in ('loader', 'normal'):
+            raise ValueError('Expected boot_mode loader or normal')
+        self.boot_mode = boot_mode
         self.initial_gpio_inputs = {}
         for port, pin, value in gpio_inputs:
             # Validate API callers as strictly as the CLI.
@@ -49,14 +52,38 @@ class LoaderSession:
             self.initial_gpio_inputs[key] = value
         # Descriptor discovery uses a separate CPU: Linux subsequently serves
         # these descriptors, not the firmware's EP0 state machine.
-        _, self.device, self.config, self.report = enumerate_loader(flash)
+        self.device = self.config = self.report = None
+        if boot_mode == 'loader':
+            _, self.device, self.config, self.report = enumerate_loader(flash)
         self.flash = flash.copy()
-        self.flash[0x100] &= 0xff00
+        if boot_mode == 'loader':
+            self.flash[0x100] &= 0xff00
         self.emulate_flash = emulate_flash
         self.cpu = self.host = None
         self.failed = False
         self.restart_pending = False
-        self.phase = 'loader'
+        self.phase = 'loader' if boot_mode == 'loader' else 'normal-pending'
+
+    def _apply_initial_inputs(self):
+        for (port, pin), value in self.initial_gpio_inputs.items():
+            self.cpu.set_gpio_inputs(port, value << pin, 1 << pin)
+            LOG.warning('Explicit simulated board input P%i.%i=%i '
+                        '(not established by USB capture)', port, pin, value)
+
+    def boot_normal(self, max_steps=100000):
+        """Cold-boot unmodified flash; a bad marker naturally selects recovery."""
+        if self.boot_mode != 'normal' or self.cpu is not None:
+            raise ValueError('Normal boot requires a fresh normal-mode session')
+        self.cpu = SN8F22E80B(BytesIO(pack('<16384H', *self.flash)),
+                             emulate_flash=self.emulate_flash)
+        self._apply_initial_inputs()
+        LOG.info('Normal boot from reset vector; ROM 0100 marker %04x left unchanged',
+                 self.flash[0x100])
+        self._run_reset(max_steps)
+        if self.phase == 'loader':
+            self.boot_mode = 'loader'
+            _, self.device, self.config, self.report = enumerate_loader(self.flash)
+            LOG.info('Firmware selected recovery because its application marker is invalid')
 
     def cold_restart(self, max_steps=100000):
         """Preserve flash and execute a fresh reset, without clearing its marker.
@@ -75,6 +102,10 @@ class LoaderSession:
         self.cpu = SN8F22E80B(BytesIO(pack('<16384H', *self.flash)),
                              emulate_flash=self.emulate_flash)
         self.cpu._gpio_inputs = board_inputs
+
+        self._run_reset(max_steps)
+
+    def _run_reset(self, max_steps):
         self.phase = 'reset'
         try:
             for _ in range(max_steps):
@@ -92,12 +123,19 @@ class LoaderSession:
             raise TimeoutError('Reset/startup instruction limit at PC %#04x' % self.cpu.pc)
         except (UnsupportedHardware, TimeoutError, ValueError, IndexError):
             self.failed = True
-            LOG.exception('Cold restart stopped in %s at PC %#04x; '
-                          'programmed flash retained; no synthetic PID published',
-                          self.phase, self.cpu.pc)
+            instruction_pc = self.cpu.last_instruction_pc
+            if instruction_pc is None:
+                instruction_pc = self.cpu.pc
+            LOG.exception('Reset/startup stopped in %s at PC %#04x '
+                          '[last instruction %04x: %s]; '
+                          'flash retained in memory; no synthetic PID published',
+                          self.phase, self.cpu.pc, instruction_pc,
+                          self.cpu.disassemble_at(instruction_pc))
             raise
 
     def enable(self):
+        if self.boot_mode != 'loader':
+            raise RuntimeError('Normal application USB is not ready for publication')
         if self.restart_pending:
             raise RuntimeError('Cannot reconfigure while an acknowledged restart is pending')
         board_inputs = None
@@ -111,10 +149,7 @@ class LoaderSession:
         if board_inputs is not None:
             self.cpu._gpio_inputs = board_inputs
         else:
-            for (port, pin), value in self.initial_gpio_inputs.items():
-                self.cpu.set_gpio_inputs(port, value << pin, 1 << pin)
-                LOG.warning('Explicit simulated board input P%i.%i=%i '
-                            '(not established by USB capture)', port, pin, value)
+            self._apply_initial_inputs()
         self.host = BootloaderHost(self.cpu)
         self.host.reset()
         self.host.controlWrite(0, 5, 1, 0, b'')
@@ -122,6 +157,8 @@ class LoaderSession:
         self.failed = False
 
     def request(self, request_type, request, value, index, length, data=b''):
+        if getattr(self, 'boot_mode', 'loader') != 'loader':
+            raise EndpointStall()
         # Kernel serves device/config/string descriptors. HID/report descriptors
         # belong to FunctionFS and are served from actual firmware discovery.
         if request_type == 0x81 and request == 6 and index == 0:
@@ -302,7 +339,9 @@ def main():
     parser.add_argument('--emulate-flash', action='store_true',
                         help='Allow documented ISP commands in private RAM flash only')
     parser.add_argument('--probe', action='store_true',
-                        help='Discover descriptors offline; no root/FunctionFS needed')
+                        help='Offline descriptors/startup probe; no root/FunctionFS needed')
+    parser.add_argument('--boot-mode', choices=('loader', 'normal'), default='loader',
+                        help='Force recovery in private flash, or boot unmodified flash normally')
     parser.add_argument('--gpio-input', action='append', type=parse_gpio_input, default=[],
                         metavar='P0.0=1',
                         help='Explicit static external GPIO drive (repeatable; unverified board assumption)')
@@ -316,9 +355,15 @@ def main():
     logging.basicConfig(level=logging.INFO, format='%(levelname)s %(message)s')
     try:
         session = LoaderSession(load(args.dump), emulate_flash=args.emulate_flash,
-                                gpio_inputs=args.gpio_input)
+                                gpio_inputs=args.gpio_input, boot_mode=args.boot_mode)
     except ValueError as exc:
         parser.error(str(exc))
+    if args.boot_mode == 'normal':
+        try:
+            session.boot_normal()
+        except (UnsupportedHardware, TimeoutError, ValueError, IndexError):
+            parser.exit(1, 'Normal firmware startup stopped before usable application USB. '
+                        'See the named instruction/register above; no gadget was published.\n')
     vid, pid = unpack_from('<HH', session.device, 8)
     print('Firmware bootloader %04x:%04x; flash is private/in-memory only' % (vid, pid),
           flush=True)

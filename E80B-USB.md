@@ -87,6 +87,35 @@ firmware descriptors and `09da:d022`.
 Its HID report descriptor is
 `0622ff0ae002a101850709a6150026ff007508953fb102c0`.
 
+### Select normal/application boot without an update
+
+`--boot-mode loader` is the default: it invalidates the marker only in a private
+copy to force recovery. `--boot-mode normal` **does not change the marker** and
+executes reset from ROM 0000 in the supplied image. If the marker is invalid,
+the real reset code naturally selects recovery instead.
+
+To debug normal startup offline, without root or a mounted gadget:
+
+```sh
+python e80_usb_gadget.py ../a4tech-bloody-secret/memdumps/J95_memdump.txt \
+  --boot-mode normal --probe \
+  --gpio-input P0.0=1 --gpio-input P0.3=1 --gpio-input P2.0=1 \
+  --gpio-input P5.4=1 --gpio-input P5.5=1
+```
+
+The GPIO levels are **explicit lab assumptions, not measured hardware**.
+This reaches `TC1M (0xBC)` directly in the original application, without
+replaying/programming firmware. Without those assumptions it stops on unknown
+board inputs. `--emulate-flash` is not necessary for this startup test.
+
+**Normal startup is selectable, but usable normal-mode USB is not implemented.**
+The current command exits with status 1 at the unsupported peripheral, before
+publishing any gadget. It does not use captured/static application descriptors
+to pretend that the firmware completed startup. The same `--boot-mode normal`
+option is accepted alongside `--udc`, but cannot yet create a normal mouse.
+This mode runs the application already in the supplied dump; an update made
+by a previous process was private memory and was not saved back to that dump.
+
 ## 2. Prepare Linux (explicit administrator actions)
 
 Required: a kernel with `CONFIG_USB_DUMMY_HCD`, `CONFIG_USB_CONFIGFS`, and

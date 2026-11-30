@@ -10,6 +10,8 @@ from struct import pack, unpack
 from typing import Optional
 
 from .simsn8 import SN8, ByteProperty, BitProperty, EndpointNAK, EndpointStall
+from .e80regs import SFR_NAMES
+from .e80dis import disassemble as disassemble_e80
 
 
 class UnsupportedHardware(NotImplementedError):
@@ -45,7 +47,8 @@ REGISTERS = {
     'USB_INT_EN': 0xcf, 'EP_ACK': 0xd0, 'EP_NAK': 0xd1,
     'UCFG': 0xd2, 'UEPDIR': 0xd3, 'UEPISO': 0xd4,
     'UPID': 0xe3, 'UFRMNO_L': 0xe4, 'UFRMNO_H': 0xe5,
-    'UFRECTL': 0xe6, 'UTOGGLE': 0xe8, 'STKP': 0xef,
+    'PHYPRM': 0xe6, 'UFRECTL': 0xe6,  # Old name retained as a compatibility alias.
+    'UTOGGLE': 0xe8, 'STKP': 0xef,
 }
 for _index in range(8):
     REGISTERS['W%i' % _index] = 0x88 + _index
@@ -177,6 +180,7 @@ class SN8F22E80B(SN8):
         self.push_buf = (None, None)
         self._stkp_underflow = False
         self._stack_depth = 0
+        self.last_instruction_pc = None
         # Undefined RAM/working-register power-on values remain undefined.
         self.ram[:] = [None] * len(self.ram)
         for address in set(REGISTERS.values()):
@@ -192,11 +196,18 @@ class SN8F22E80B(SN8):
     def __repr__(self):
         return '<SN8F22E80B pc=%04x cycles=%i>' % (self.pc, self.cycle_count)
 
+    def disassemble_current(self):
+        return self.disassemble_at(self.pc)
+
+    def disassemble_at(self, address):
+        return disassemble_e80(self.flash[address], rbank=self.RBANK)
+
     def _check_address(self, address):
         if not (0 <= address < 0x480 or 0x500 <= address < 0x600):
             raise UnsupportedHardware('Unmapped E80B RAM address %#x' % address)
         if 0x80 <= address < 0x100 and address not in REGISTERS.values() and address not in (0x90, 0x91):
-            raise UnsupportedHardware('Unmodeled E80B register %#x' % address)
+            raise UnsupportedHardware('Unmodeled E80B register %#x (%s)' %
+                                      (address, SFR_NAMES.get(address, 'reserved/unknown')))
         if 0x500 <= address < 0x600 and not self.UCFG & 1:
             raise UnsupportedHardware('USB RAM accessed while disabled')
 
@@ -387,6 +398,7 @@ class SN8F22E80B(SN8):
             raise UnsupportedHardware('E80B interrupt dispatch is not yet implemented')
 
     def step(self):
+        self.last_instruction_pc = self.pc
         instruction = self.flash[self.pc]
         if instruction & 0xff00 in (0x3900, 0x3a00, 0x3b00, 0x3e00):
             address = self.bankify(instruction & 0xff)
@@ -402,7 +414,8 @@ class SN8F22E80B(SN8):
             self.tic()
             return
         if 0x3800 <= instruction < 0x4000:
-            raise UnsupportedHardware('E80B extended opcode %#04x at PC %#04x' % (instruction, self.pc))
+            raise UnsupportedHardware('E80B extended opcode %#04x at PC %#04x (%s)' %
+                                      (instruction, self.pc, self.disassemble_current()))
         if instruction < 0x3000 and instruction not in self._no_operand_instruction_dict and instruction & 0xff00 not in self._instruction_dict:
             raise UnsupportedHardware('Opcode %#04x at PC %#04x' % (instruction, self.pc))
         super().step()
