@@ -144,7 +144,7 @@ class E80BTest(unittest.TestCase):
 
     def test_extended_instruction_is_not_misdecoded_as_mov(self):
         flash = image()
-        flash[0] = 0x3800  # MUL: not implemented, MUST NOT become B0MOV.
+        flash[0] = 0x3c00  # CALLHL: not implemented, MUST NOT become B0MOV.
         with self.assertRaisesRegex(UnsupportedHardware, 'extended opcode'):
             cpu_for(flash).step()
 

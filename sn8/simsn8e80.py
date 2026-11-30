@@ -530,6 +530,9 @@ class SN8F22E80B(SN8):
             return
         self.last_instruction_pc = self.pc
         instruction = self.flash[self.pc]
+        if instruction & 0xff00 == 0x3800:
+            self.multiply(self.bankify(instruction & 0xff))
+            return
         if instruction & 0xff00 == 0x3f00:  # RETLW: RET plus literal into ACC.
             self.A = instruction & 0xff
             self.ret()
@@ -562,6 +565,20 @@ class SN8F22E80B(SN8):
         else:
             self.A = value
         self.FZ = value == 0
+        self.tic()
+
+    def multiply(self, address):
+        """Manual instruction table: unsigned A*M -> R:A, Z from A, two cycles."""
+        if self.A is None:
+            raise ValueError('Uninitialized E80B accumulator at PC %#x' % self.pc)
+        self.pc += 1
+        product = self.A * self.read(address)
+        self.A = product & 0xff
+        self.R = product >> 8
+        self.FZ = self.A == 0
+        # C and DC are unchanged. IRQ dispatch remains at whole-instruction
+        # boundaries even if a peripheral asserts its request during these tics.
+        self.tic()
         self.tic()
 
     def _call(self, address):
