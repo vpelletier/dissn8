@@ -408,7 +408,12 @@ class BootloaderHost:
         self._finish()
         return bytes(result)
 
-    def controlWrite(self, request_type, request, value, index, data):
+    def controlWrite(self, request_type, request, value, index, data, *, finish=True):
+        """Write and ACK status; optionally omit draining to the polling loop.
+
+        A reset command leaves that loop permanently after status. Its caller
+        must take ownership of subsequent execution, not wait for idle_pc.
+        """
         if len(data) > 0xffff:
             raise ValueError('USB control write too long')
         self._remaining = self.max_steps
@@ -419,7 +424,8 @@ class BootloaderHost:
         status = self._transaction(self.cpu.usb.recv, 0)
         if status:
             raise ValueError('Expected empty USB status packet')
-        self._finish()
+        if finish:
+            self._finish()
 
 
 for _name, _address in REGISTERS.items():

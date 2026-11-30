@@ -18,6 +18,7 @@ class SessionTest(unittest.TestCase):
         self.session.report = b'actual report'
         self.session.config = bytes(range(34))
         self.session.failed = False
+        self.session.restart_pending = False
         self.session.host = Mock()
 
     def test_report_descriptor_is_cached_and_truncated(self):
@@ -42,12 +43,21 @@ class SessionTest(unittest.TestCase):
         self.session.request(0x21, 0x0a, 0, 0, 0)
         self.session.host.controlWrite.assert_called_once_with(0x21, 0x0a, 0, 0, b'')
 
-    def test_reject_restart_and_alias(self):
+    def test_restart_and_alias_ack_before_scheduling_reset(self):
         for command in (0, 8):
-            with self.assertRaises(EndpointStall):
-                self.session.request(0x21, 9, 0x307, 0, 64,
-                                     bytes([7, command]) + bytes(62))
-        self.session.host.controlWrite.assert_not_called()
+            self.session.restart_pending = False
+            self.session.host.reset_mock()
+            data = bytes([7, command]) + bytes(62)
+            self.session.request(0x21, 9, 0x307, 0, 64, data)
+            self.session.host.controlWrite.assert_called_once_with(
+                0x21, 9, 0x307, 0, data, finish=False)
+            self.assertTrue(self.session.restart_pending)
+
+    def test_pending_reset_rejects_subsequent_feature_requests(self):
+        self.session.restart_pending = True
+        with self.assertRaises(EndpointStall):
+            self.session.request(0xa1, 1, 0x307, 0, 64)
+        self.session.host.controlRead.assert_not_called()
 
     def test_wrong_interface_or_report_stalls(self):
         for value, index in ((0x307, 2), (0x207, 0)):
@@ -100,6 +110,20 @@ class SetupTest(unittest.TestCase):
         self.ep0.read.assert_called_once_with(64)
         self.session.request.assert_called_once_with(0x21, 9, 0x307, 0, 64, data)
         self.ep0.write.assert_not_called()
+
+    def test_full_out_hex_logged_before_firmware_fault(self):
+        data = bytes(range(64))
+        self.ep0.read.return_value = data
+        self.session.request.side_effect = EndpointStall()
+        with self.assertLogs('e80-gadget', level='INFO') as logs:
+            handle_setup(self.session, self.ep0, 0x21, 9, 0x307, 0, 64)
+        self.assertIn('OUT 64 bytes: ' + data.hex(), '\n'.join(logs.output))
+
+    def test_full_in_hex_logged(self):
+        self.session.request.return_value = bytes(range(64))
+        with self.assertLogs('e80-gadget', level='INFO') as logs:
+            handle_setup(self.session, self.ep0, 0xa1, 1, 0x307, 0, 64)
+        self.assertIn('IN 64 bytes: ' + bytes(range(64)).hex(), '\n'.join(logs.output))
 
     def test_in_reply_is_written(self):
         self.session.request.return_value = b'reply'
@@ -294,6 +318,36 @@ class WorkshopCaptureTest(unittest.TestCase):
         self.assertEqual(session.cpu.flash[0x100:0x110], [
             int.from_bytes(report[i:i + 2], 'little') for i in range(8, 40, 2)
         ])
+
+    def test_restart_invalid_marker_reenters_loader_without_losing_flash(self):
+        session = self.session(emulate_flash=True)
+        original = session.cpu.flash.copy()
+        old_cpu = session.cpu
+        session.request(0x21, 9, 0x307, 0, 64, bytes([7]) + bytes(63))
+        self.assertTrue(session.restart_pending)
+        session.cold_restart()
+        self.assertIsNot(session.cpu, old_cpu)
+        self.assertEqual(session.cpu.flash, original)
+        self.assertEqual(session.phase, 'loader')
+        self.assertEqual(session.cpu.pc, 0x26)
+        self.assertFalse(session.failed)
+        self.assertFalse(session.restart_pending)
+
+    def test_restart_valid_marker_preserves_flash_and_reports_application_blocker(self):
+        session = self.session(emulate_flash=True)
+        # Restore the original marker in private flash, representing commit.
+        session.cpu.flash[0x100] = 0xa4a4
+        original = session.cpu.flash.copy()
+        session.request(0x21, 9, 0x307, 0, 64, bytes([7]) + bytes(63))
+        with self.assertLogs('e80-gadget', level='ERROR') as logs:
+            with self.assertRaisesRegex(UnsupportedHardware, 'register 0x9b'):
+                session.cold_restart()
+        self.assertIn('application-starting', '\n'.join(logs.output))
+        self.assertEqual(session.cpu.flash, original)
+        self.assertEqual(session.cpu.flash[0x100], 0xa4a4)
+        self.assertEqual(session.cpu.pc, 0x1b03)
+        self.assertTrue(session.failed)
+        self.assertFalse(session.restart_pending)
 
 
 if __name__ == '__main__':

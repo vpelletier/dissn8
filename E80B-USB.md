@@ -39,8 +39,16 @@ This is not libvirt “Add Hardware -> USB Host Device”; do not configure both
   after descriptor enumeration still encounters uninitialized RAM. The earlier
   out-of-range MOVC observation was from J90S, not established for this dump.
   Descriptor discovery/readback alone is not proof of a complete Bloody flow.
-- Restart commands deliberately stall. Normal application execution, automatic
-  PID switching, interrupt mouse reports, and a complete update are not implemented.
+- Restart commands now execute firmware through the status ACK, then schedule
+  gadget teardown and a functional cold reset with the **programmed flash and
+  marker preserved**. This is not watchdog-timing emulation. Invalid markers
+  re-enter recovery; valid markers enter the application.
+  Application startup currently stops at unsupported GPIO register **P0W
+  (0x9B)**, before EP0 initialization completes: PC **0x1B03** in the original
+  J95 dump, **0x1B52** after replaying the supplied Workshop update.
+  No application PID is synthesized. The gadget is detached before this failure,
+  and the process exits with an explicit error. Application USB, automatic PID
+  switching, interrupt mouse reports and a complete update remain unimplemented.
   The advertised interrupt endpoint is present but does not generate input.
   The gadget now explicitly sets configfs `max_speed` to `full-speed` before
   UDC binding and supplies only full-speed descriptors, matching the USB 1.1
@@ -125,8 +133,12 @@ sudo .venv-gadget/bin/python e80_usb_gadget.py \
 ```
 
 Do not confuse simulated success with real hardware recovery. The final
-application restart is still deliberately blocked by this bridge.
-Keep the terminal open for SETUP, STALL and firmware-fault logs.
+restart now detaches and runs reset, but application startup still encounters
+the GPIO blocker above; it does not yet return as a usable application device.
+Keep the terminal open for SETUP, STALL and firmware-fault logs. Each OUT report
+and IN response is logged as its **complete hex payload**, with byte count.
+OUT bytes are logged before firmware execution, including the report that
+caused a fault; this is not merely a setup-header trace.
 Only the named configfs gadget `sn8-e80-lab` is created. Existing gadgets are
 not removed; an existing gadget with that name causes startup to fail.
 
@@ -202,7 +214,7 @@ is logged rather than retried or treated as an emulator fault.
 
 Offline J95 descriptor discovery and the session's private flash
 write/GET_REPORT/reconnect regression pass. Unit tests cover routing, descriptor caching, request limits,
-restart refusal, fault latching, and physical-controller rejection.
+restart ACK/reset handoff, fault latching, and physical-controller rejection.
 The supplied real-hardware Workshop capture's 15 bootloader descriptor responses
 and all three initial probe replies match the J95 dump byte-for-byte. All 977
 captured application writes also replay successfully with in-memory flash

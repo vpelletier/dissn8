@@ -9,15 +9,16 @@ import ctypes
 import errno
 import functools
 import logging
+from io import BytesIO
 from pathlib import Path
 import select
 import signal
-from struct import unpack_from
+from struct import pack, unpack_from
 
 from boot_probe import load
 from e80_bootloader import boot, enumerate_loader
 from sn8.simsn8 import EndpointStall
-from sn8.simsn8e80 import BootloaderHost, UnsupportedHardware
+from sn8.simsn8e80 import BootloaderHost, SN8F22E80B, UnsupportedHardware
 
 LOG = logging.getLogger('e80-gadget')
 
@@ -34,8 +35,49 @@ class LoaderSession:
         self.emulate_flash = emulate_flash
         self.cpu = self.host = None
         self.failed = False
+        self.restart_pending = False
+        self.phase = 'loader'
+
+    def cold_restart(self, max_steps=100000):
+        """Preserve flash and execute a fresh reset, without clearing its marker.
+
+        The loader uses a watchdog loop to reset after the status ACK. This is
+        an explicit functional cold-reset handoff, not watchdog timing emulation.
+        Never publish an application PID unless its firmware can initialize and
+        provide descriptors; currently GPIO/IRQ support blocks that path.
+        """
+        if not self.restart_pending:
+            raise ValueError('No acknowledged restart is pending')
+        self.flash = self.cpu.flash.copy()
+        self.restart_pending = False
+        self.host = None
+        self.cpu = SN8F22E80B(BytesIO(pack('<16384H', *self.flash)),
+                             emulate_flash=self.emulate_flash)
+        self.phase = 'reset'
+        try:
+            for _ in range(max_steps):
+                if self.cpu.pc == 0x26 and self.phase != 'application-starting':
+                    self.phase = 'loader'
+                    self.failed = False
+                    return
+                if self.cpu.pc == 0x118:
+                    self.phase = 'application-starting'
+                if (self.phase == 'application-starting' and self.cpu.FUDE
+                        and self.cpu.UCFG & 0x31 == 0x31 and self.cpu.UE0R & 0x80):
+                    raise UnsupportedHardware(
+                        'Application EP0 enabled, but application USB/IRQ host is not implemented')
+                self.cpu.step()
+            raise TimeoutError('Reset/startup instruction limit at PC %#04x' % self.cpu.pc)
+        except (UnsupportedHardware, TimeoutError, ValueError, IndexError):
+            self.failed = True
+            LOG.exception('Cold restart stopped in %s at PC %#04x; '
+                          'programmed flash retained; no synthetic PID published',
+                          self.phase, self.cpu.pc)
+            raise
 
     def enable(self):
+        if self.restart_pending:
+            raise RuntimeError('Cannot reconfigure while an acknowledged restart is pending')
         if self.cpu is not None:
             self.flash = self.cpu.flash.copy()
         # Retain flash across reconnects, but always enter the loader. A real
@@ -58,6 +100,8 @@ class LoaderSession:
                 return self.config[18:27][:length]
         if self.failed or self.host is None:
             raise EndpointStall()
+        if self.restart_pending:
+            raise EndpointStall()
         set_idle = request_type == 0x21 and request == 0x0a and length == len(data) == 0
         if index != 0 or (value != 0x0307 and not set_idle):
             raise EndpointStall()
@@ -69,10 +113,12 @@ class LoaderSession:
             method = lambda: self.host.controlRead(request_type, request, value, index, length)
         elif request_type == 0x21 and request == 9 and length == len(data) == 64 and data[0] == 7:
             if data[1] & 7 == 0:
-                # Do not execute application reset or pretend to re-enumerate.
-                LOG.warning('STALL restart: application lifecycle is not implemented')
-                raise EndpointStall()
-            method = lambda: self.host.controlWrite(request_type, request, value, index, data)
+                def method():
+                    self.host.controlWrite(request_type, request, value, index, data, finish=False)
+                    self.restart_pending = True
+                    LOG.info('Firmware ACKed restart; detach/reset handoff pending')
+            else:
+                method = lambda: self.host.controlWrite(request_type, request, value, index, data)
         else:
             raise EndpointStall()
         try:
@@ -105,8 +151,11 @@ def handle_setup(session, ep0, request_type, request, value, index, length):
             # In FunctionFS read(0) ACKs a no-data OUT request. Doing it before
             # validation makes a subsequent halt fail with ESRCH.
             data = ep0.read(length) if not is_in and length else b''
+            if not is_in:
+                LOG.info('OUT %i bytes: %s', len(data), data.hex())
             reply = session.request(request_type, request, value, index, length, data)
             if is_in:
+                LOG.info('IN %i bytes: %s', len(reply), reply.hex())
                 ep0.write(reply)
             elif not length:
                 ep0.read(0)
@@ -164,6 +213,8 @@ def make_gadget(session, udc, *, firmware_identity=True):
 
     class LoaderFunction(functionfs.Function):
         def onEnable(self):
+            if session.restart_pending:
+                return  # A reset supersedes any queued reconfiguration.
             super().onEnable()
             session.enable()
             LOG.info('Configured; firmware class-request session ready')
@@ -253,22 +304,34 @@ def main():
 
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
-    with make_gadget(session, args.udc, firmware_identity=args.firmware_identity) as gadget:
-        with select.epoll() as poller:
-            handlers = {}
-            for config_function in gadget._iterFunctions():
-                function = config_function.function
-                fd = function.eventfd.fileno()
-                poller.register(fd, select.EPOLLIN)
-                handlers[fd] = function.processEvents
-            LOG.info('Published firmware bootloader (%04x:%04x) on %s; '
-                     'match its dummy_hcd bus/device before SPICE redirection',
-                     vid, pid, args.udc)
-            LOG.info('Full-speed only; string identity: %s',
-                     'firmware (no device strings)' if args.firmware_identity else 'named override')
-            while not stopping:
-                for fd, _ in poller.poll(0.25):
-                    handlers[fd]()
+    while not stopping:
+        with make_gadget(session, args.udc, firmware_identity=args.firmware_identity) as gadget:
+            with select.epoll() as poller:
+                handlers = {}
+                for config_function in gadget._iterFunctions():
+                    function = config_function.function
+                    fd = function.eventfd.fileno()
+                    poller.register(fd, select.EPOLLIN)
+                    handlers[fd] = function.processEvents
+                LOG.info('Published firmware bootloader (%04x:%04x) on %s; '
+                         'match its dummy_hcd bus/device before SPICE redirection',
+                         vid, pid, args.udc)
+                LOG.info('Full-speed only; string identity: %s',
+                         'firmware (no device strings)' if args.firmware_identity else 'named override')
+                while not stopping and not session.restart_pending:
+                    for fd, _ in poller.poll(0.25):
+                        handlers[fd]()
+                        if session.restart_pending:
+                            break
+        # Context exit unbinds UDC and closes FunctionFS before CPU reset.
+        if stopping or not session.restart_pending:
+            break
+        LOG.info('Virtual USB detached; cold-resetting preserved programmed flash')
+        try:
+            session.cold_restart()
+        except (UnsupportedHardware, TimeoutError, ValueError, IndexError):
+            parser.exit(1, 'Application startup is not supported yet; '
+                        'see the logged PC/peripheral. No application PID was spoofed.\n')
     LOG.info('Gadget detached and cleaned up; private flash discarded')
 
 
