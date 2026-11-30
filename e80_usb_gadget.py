@@ -180,9 +180,8 @@ def make_gadget(session, udc):
         idProduct=unpack_from('<H', device, 10)[0],
         bcdDevice=unpack_from('<H', device, 12)[0],
         lang_dict={0x409: {
-            'manufacturer': 'SN8 emulator (virtual)',
-            'product': 'J95 bootloader LAB - virtual',
-            'serialnumber': 'SN8-E80-LAB',
+            'manufacturer': 'A4Tech Co., Ltd.',
+            'product': 'USB Device',
         }},
         config_list=[{
             'bmAttributes': session.config[7],
@@ -241,7 +240,9 @@ def main():
                 fd = function.eventfd.fileno()
                 poller.register(fd, select.EPOLLIN)
                 handlers[fd] = function.processEvents
-            LOG.info('Published SN8-E80-LAB; select ONLY this virtual device in SPICE')
+            LOG.info('Published A4Tech Co., Ltd. USB Device (%04x:%04x) on %s; '
+                     'match its dummy_hcd bus/device before SPICE redirection',
+                     vid, pid, args.udc)
             while not stopping:
                 for fd, _ in poller.poll(0.25):
                     handlers[fd]()

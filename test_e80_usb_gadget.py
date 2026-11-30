@@ -5,7 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 import warnings
-from unittest.mock import Mock, call
+from unittest.mock import Mock, call, patch
 
 from e80_usb_gadget import LoaderSession, validate_udc, handle_setup
 from sn8.simsn8 import EndpointStall
@@ -148,6 +148,26 @@ class ControllerTest(unittest.TestCase):
 
 @unittest.skipUnless(importlib.util.find_spec('functionfs'), 'Install functionfs for serialization test')
 class FunctionFSTest(unittest.TestCase):
+    def test_device_identity_uses_requested_name_and_firmware_ids(self):
+        from e80_usb_gadget import make_gadget
+        session = Mock()
+        session.device = bytes.fromhex('1201100100000040da0922d0020000000001')
+        session.config = bytes.fromhex(
+            '090222000101008032090400000103000000092100010001221800070581031000ff')
+        with patch('functionfs.gadget.Gadget') as gadget:
+            make_gadget(session, 'dummy_udc.0')
+        options = gadget.call_args.kwargs
+        self.assertEqual(options['lang_dict'], {0x409: {
+            'manufacturer': 'A4Tech Co., Ltd.', 'product': 'USB Device',
+        }})
+        self.assertEqual(options['idVendor'], 0x09da)
+        self.assertEqual(options['idProduct'], 0xd022)
+        self.assertEqual(options['bcdUSB'], 0x0110)
+        self.assertEqual(options['bcdDevice'], 2)
+        function = options['config_list'][0]['function_list'][0]
+        descriptors = function._getFunction.keywords['fs_list']
+        self.assertEqual(b''.join(bytes(d) for d in descriptors), session.config[9:])
+
     def test_class_specific_descriptor_serializes(self):
         import functionfs
         import functionfs.ch9

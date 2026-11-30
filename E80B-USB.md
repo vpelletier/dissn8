@@ -45,8 +45,12 @@ This is not libvirt “Add Hardware -> USB Host Device”; do not configure both
 - Flash persists across reconfiguration within the process; entering each new
   session invalidates the application marker in that private copy to force
   recovery. Exit discards everything. The input dump is never modified.
-- Product/serial strings are intentionally labelled **virtual / SN8-E80-LAB**;
-  VID:PID is firmware-derived (`09da:d022` for this J95 dump).
+- Manufacturer is **A4Tech Co., Ltd.**, product is **USB Device** (combined
+  display name: **A4Tech Co., Ltd. USB Device**). No synthetic serial is
+  advertised. VID:PID is firmware-derived (`09da:d022` for this J95 dump).
+  The raw dumped loader actually has zero manufacturer/product/serial indices;
+  the two readable strings are an explicit naming override, not recovered
+  firmware strings. Other firmware-derived identity fields remain unchanged.
 - Only an explicit `dummy_udc.*` with driver identity `dummy_udc` is accepted.
   No physical gadget controller is selected automatically.
 
@@ -110,9 +114,13 @@ Keep the terminal open for SETUP, STALL and firmware-fault logs.
 Only the named configfs gadget `sn8-e80-lab` is created. Existing gadgets are
 not removed; an existing gadget with that name causes startup to fail.
 
-On the client, `lsusb -d 09da:d022` should show the virtual device. Verify the
-**SN8-E80-LAB serial and virtual product string**, not just VID:PID: an actual
-mouse could share those IDs. `lsusb -v`/the sysfs device files can show strings.
+On the client, `lsusb -d 09da:d022` should show the virtual device. Its name and
+IDs can now match a physical device: **identify it by the dummy_hcd USB bus
+and port topology**, not by name or VID:PID alone. Use `lsusb -t` and the
+corresponding `/sys/bus/usb/devices/` ancestry to distinguish the dummy controller
+from physical USB controllers before selecting its bus/device in SPICE.
+The name shown by `lsusb`/SPICE may come from a USB ID database or cached host
+metadata, not directly from USB string descriptors.
 
 ## 4. Redirect from virt-manager
 
@@ -124,8 +132,8 @@ virtual USB device (typically distribution usbredir/polkit integration).
 
 1. Open the VM console.
 2. Choose **Virtual Machine -> Redirect USB device** (wording varies).
-3. Select **only the virtual J95 bootloader / SN8-E80-LAB**, after matching its
-   bus/device and strings on Linux. Never select the real Bloody mouse.
+3. Select **A4Tech Co., Ltd. USB Device** only after matching its bus/device
+   to the **dummy_hcd** controller on Linux. Never select the real Bloody mouse.
 4. Check Windows Device Manager for the redirected HID and `VID_09DA&PID_D022`.
 5. Start Bloody and retain the gadget terminal log for the first failed request.
 
@@ -135,6 +143,11 @@ permissions, and any existing USB/HID redirection filters. Do not broadly
 allow all HID devices or run virt-manager as root just to bypass a restriction.
 Selection may work while Bloody detection fails; that is useful experimental
 evidence, not a successful protocol/update test.
+
+After changing the name, stop/restart the gadget and reconnect it in SPICE so
+Windows sees the new descriptors. Naming alone may not make Bloody probe the
+device: its bootloader VID/PID and HID usages remain those in the J95 dump,
+not the normal application's identity. No application PID is spoofed.
 
 ## Stop / cleanup
 
