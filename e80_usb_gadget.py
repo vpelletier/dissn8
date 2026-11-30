@@ -58,9 +58,14 @@ class LoaderSession:
                 return self.config[18:27][:length]
         if self.failed or self.host is None:
             raise EndpointStall()
-        if index != 0 or value != 0x0307:
+        set_idle = request_type == 0x21 and request == 0x0a and length == len(data) == 0
+        if index != 0 or (value != 0x0307 and not set_idle):
             raise EndpointStall()
-        if request_type == 0xa1 and request == 1 and 0 < length <= 64:
+        if set_idle:
+            # The actual J95 dumped loader ACKs this HID initialization request.
+            # Execute it instead of substituting a bridge-generated success.
+            method = lambda: self.host.controlWrite(request_type, request, value, index, data)
+        elif request_type == 0xa1 and request == 1 and 0 < length <= 64:
             method = lambda: self.host.controlRead(request_type, request, value, index, length)
         elif request_type == 0x21 and request == 9 and length == len(data) == 64 and data[0] == 7:
             if data[1] & 7 == 0:
@@ -143,7 +148,15 @@ def descriptor_list(raw, functionfs):
     return result
 
 
-def make_gadget(session, udc):
+def configure_full_speed(function_path):
+    """Set gadget speed before FunctionFS starts and before the UDC is bound."""
+    gadget_path = Path(function_path).parent.parent
+    if gadget_path.name != 'sn8-e80-lab' or Path(function_path).parent.name != 'functions':
+        raise ValueError('Unexpected gadget function path')
+    (gadget_path / 'max_speed').write_text('full-speed')
+
+
+def make_gadget(session, udc, *, firmware_identity=False):
     # Optional dependency: offline tests and --probe need only the emulator.
     import functionfs
     import functionfs.ch9
@@ -162,15 +175,17 @@ def make_gadget(session, udc):
         def onSetup(self, request_type, request, value, index, length):
             handle_setup(session, self.ep0, request_type, request, value, index, length)
 
+    class FullSpeedFunctionFS(functionfs.gadget.ConfigFunctionFFS):
+        def start(self, path):
+            # The library has no max_speed argument. This hook runs after
+            # gadget creation but before its single function/UDC is enabled.
+            configure_full_speed(path)
+            super().start(path)
+
     descriptors = descriptor_list(session.config[9:], functionfs)
-    high_speed = descriptor_list(session.config[9:], functionfs)
-    for descriptor in high_speed:
-        if descriptor.bDescriptorType == 5 and descriptor.bmAttributes & 3 == 3:
-            # FS interrupt bInterval is milliseconds; HS uses 2**(n-1)
-            # microframes. Round up (the idle endpoint emits no reports).
-            microframes = max(1, descriptor.bInterval * 8)
-            descriptor.bInterval = min(16, (microframes - 1).bit_length() + 1)
     device = session.device
+    if firmware_identity and any(device[14:17]):
+        raise ValueError('Raw string identity supports only loaders with no device strings')
     return functionfs.gadget.Gadget(
         name='sn8-e80-lab',
         udc=udc,
@@ -179,7 +194,7 @@ def make_gadget(session, udc):
         idVendor=unpack_from('<H', device, 8)[0],
         idProduct=unpack_from('<H', device, 10)[0],
         bcdDevice=unpack_from('<H', device, 12)[0],
-        lang_dict={0x409: {
+        lang_dict={} if firmware_identity else {0x409: {
             'manufacturer': 'A4Tech Co., Ltd.',
             'product': 'USB Device',
         }},
@@ -187,10 +202,10 @@ def make_gadget(session, udc):
             'bmAttributes': session.config[7],
             # Configfs units are mA, USB descriptor units are 2mA.
             'MaxPower': session.config[8] * 2,
-            'function_list': [functionfs.gadget.ConfigFunctionFFS(
+            'function_list': [FullSpeedFunctionFS(
                 name='e80',
                 getFunction=functools.partial(
-                    LoaderFunction, fs_list=descriptors, hs_list=high_speed,
+                    LoaderFunction, fs_list=descriptors,
                     all_ctrl_recip=True,
                 ),
             )],
@@ -206,6 +221,8 @@ def main():
                         help='Allow documented ISP commands in private RAM flash only')
     parser.add_argument('--probe', action='store_true',
                         help='Discover descriptors offline; no root/FunctionFS needed')
+    parser.add_argument('--firmware-identity', action='store_true',
+                        help='Omit naming overrides to match the dumped loader string indices')
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format='%(levelname)s %(message)s')
     session = LoaderSession(load(args.dump), emulate_flash=args.emulate_flash)
@@ -232,7 +249,7 @@ def main():
 
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
-    with make_gadget(session, args.udc) as gadget:
+    with make_gadget(session, args.udc, firmware_identity=args.firmware_identity) as gadget:
         with select.epoll() as poller:
             handlers = {}
             for config_function in gadget._iterFunctions():
@@ -243,6 +260,8 @@ def main():
             LOG.info('Published A4Tech Co., Ltd. USB Device (%04x:%04x) on %s; '
                      'match its dummy_hcd bus/device before SPICE redirection',
                      vid, pid, args.udc)
+            LOG.info('Full-speed only; string identity: %s',
+                     'firmware (no device strings)' if args.firmware_identity else 'named override')
             while not stopping:
                 for fd, _ in poller.poll(0.25):
                     handlers[fd]()

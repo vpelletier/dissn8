@@ -27,6 +27,8 @@ This is not libvirt “Add Hardware -> USB Host Device”; do not configure both
   Linux serves standard enumeration, assigns the real USB address, and may
   rewrite interface/endpoint/string indices. This is not wire-accurate SIE testing.
 - Actual class GET_REPORT/SET_REPORT requests execute a separate loader CPU.
+  HID SET_IDLE also executes firmware: the J95 dump ACKs it. It must not be
+  rejected merely because its value is not feature-report ID 7.
 - Defaults to **no flash programming**. `--emulate-flash` enables only the
   existing documented erase/program model, in private memory.
 - Unsupported behavior stalls and logs a traceback; that session's class
@@ -40,8 +42,9 @@ This is not libvirt “Add Hardware -> USB Host Device”; do not configure both
 - Restart commands deliberately stall. Normal application execution, automatic
   PID switching, interrupt mouse reports, and a complete update are not implemented.
   The advertised interrupt endpoint is present but does not generate input.
-  At high speed its interval is converted to the USB high-speed encoding;
-  descriptors are therefore not byte-identical to full-speed hardware.
+  The gadget now explicitly sets configfs `max_speed` to `full-speed` before
+  UDC binding and supplies only full-speed descriptors, matching the USB 1.1
+  loader rather than introducing a synthetic high-speed mode.
 - Flash persists across reconfiguration within the process; entering each new
   session invalidates the application marker in that private copy to force
   recovery. Exit discards everything. The input dump is never modified.
@@ -51,6 +54,7 @@ This is not libvirt “Add Hardware -> USB Host Device”; do not configure both
   The raw dumped loader actually has zero manufacturer/product/serial indices;
   the two readable strings are an explicit naming override, not recovered
   firmware strings. Other firmware-derived identity fields remain unchanged.
+  `--firmware-identity` removes those overrides for a no-device-strings baseline.
 - Only an explicit `dummy_udc.*` with driver identity `dummy_udc` is accepted.
   No physical gadget controller is selected automatically.
 
@@ -149,6 +153,23 @@ Windows sees the new descriptors. Naming alone may not make Bloody probe the
 device: its bootloader VID/PID and HID usages remain those in the J95 dump,
 not the normal application's identity. No application PID is spoofed.
 
+If a real forwarded loader with the same VID/PID works but this does not, use
+the firmware identity baseline to remove the synthetic strings as a variable:
+
+```sh
+sudo .venv-gadget/bin/python e80_usb_gadget.py \
+  ../a4tech-bloody-secret/memdumps/J95_memdump.txt --udc dummy_udc.0 \
+  --firmware-identity
+```
+
+This also uses the corrected firmware-backed SET_IDLE and full-speed-only mode.
+If detection still fails, compare Windows Device Manager device status and USB
+device/configuration/HID/report descriptors for the **working forwarded loader**
+and virtual loader (USBView or USB Device Tree Viewer exports). VID/PID equality
+does not establish equality of HID usages, interface paths, descriptors or driver
+state. A report-descriptor request of 88 bytes does not mean the device must
+return 88 bytes: it returns its actual 24-byte report descriptor as a short read.
+
 ## Stop / cleanup
 
 Uncheck the device in the redirection dialog, then press Ctrl-C in the gadget
@@ -163,9 +184,9 @@ existing gadget rather than destroying possibly live state.
 
 ## Validation status
 
-No-data OUT requests (including unsupported HID SET_IDLE) are validated before
-the FunctionFS status ACK. Unsupported requests still stall; SET_IDLE is not
-silently acknowledged or emulated. A cancelled/replaced EP0 request (`ESRCH`)
+No-data OUT requests are validated before the FunctionFS status ACK. SET_IDLE
+is now forwarded to and ACKed by the dumped firmware, not silently synthesized.
+Other unsupported requests still stall. A cancelled/replaced EP0 request (`ESRCH`)
 is logged rather than retried or treated as an emulator fault.
 
 Offline J95 descriptor discovery and the session's private flash

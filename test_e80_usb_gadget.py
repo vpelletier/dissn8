@@ -7,7 +7,7 @@ import unittest
 import warnings
 from unittest.mock import Mock, call, patch
 
-from e80_usb_gadget import LoaderSession, validate_udc, handle_setup
+from e80_usb_gadget import LoaderSession, validate_udc, handle_setup, configure_full_speed
 from sn8.simsn8 import EndpointStall
 from sn8.simsn8e80 import UnsupportedHardware
 
@@ -37,6 +37,10 @@ class SessionTest(unittest.TestCase):
         data = bytes([7, 1]) + bytes(62)
         self.session.request(0x21, 9, 0x307, 0, 64, data)
         self.session.host.controlWrite.assert_called_once_with(0x21, 9, 0x307, 0, data)
+
+    def test_set_idle_routes_to_cpu(self):
+        self.session.request(0x21, 0x0a, 0, 0, 0)
+        self.session.host.controlWrite.assert_called_once_with(0x21, 0x0a, 0, 0, b'')
 
     def test_reject_restart_and_alias(self):
         for command in (0, 8):
@@ -71,7 +75,7 @@ class SetupTest(unittest.TestCase):
         self.session = Mock()
         self.ep0 = Mock()
 
-    def test_set_idle_stalls_without_premature_status_ack(self):
+    def test_rejected_no_data_out_stalls_without_premature_status_ack(self):
         self.session.request.side_effect = EndpointStall()
         with self.assertLogs('e80-gadget', level='WARNING'):
             handle_setup(self.session, self.ep0, 0x21, 0x0a, 0, 0, 0)
@@ -123,6 +127,17 @@ class SetupTest(unittest.TestCase):
 
 
 class ControllerTest(unittest.TestCase):
+    def test_full_speed_is_written_to_only_our_gadget(self):
+        with TemporaryDirectory() as directory:
+            gadget = Path(directory) / 'sn8-e80-lab'
+            function = gadget / 'functions/ffs.e80'
+            function.mkdir(parents=True)
+            (gadget / 'max_speed').write_text('super-speed')
+            configure_full_speed(function)
+            self.assertEqual((gadget / 'max_speed').read_text(), 'full-speed')
+            with self.assertRaises(ValueError):
+                configure_full_speed(Path(directory) / 'someone-else/functions/ffs.e80')
+
     def test_physical_or_path_names_rejected(self):
         for name in ('', '20980000.usb', '../dummy_udc.0', '/dummy_udc.0'):
             with self.assertRaises(ValueError):
@@ -148,12 +163,16 @@ class ControllerTest(unittest.TestCase):
 
 @unittest.skipUnless(importlib.util.find_spec('functionfs'), 'Install functionfs for serialization test')
 class FunctionFSTest(unittest.TestCase):
-    def test_device_identity_uses_requested_name_and_firmware_ids(self):
-        from e80_usb_gadget import make_gadget
+    def make_session(self):
         session = Mock()
         session.device = bytes.fromhex('1201100100000040da0922d0020000000001')
         session.config = bytes.fromhex(
             '090222000101008032090400000103000000092100010001221800070581031000ff')
+        return session
+
+    def test_device_identity_uses_requested_name_and_firmware_ids(self):
+        from e80_usb_gadget import make_gadget
+        session = self.make_session()
         with patch('functionfs.gadget.Gadget') as gadget:
             make_gadget(session, 'dummy_udc.0')
         options = gadget.call_args.kwargs
@@ -167,6 +186,31 @@ class FunctionFSTest(unittest.TestCase):
         function = options['config_list'][0]['function_list'][0]
         descriptors = function._getFunction.keywords['fs_list']
         self.assertEqual(b''.join(bytes(d) for d in descriptors), session.config[9:])
+        self.assertNotIn('hs_list', function._getFunction.keywords)
+
+    def test_raw_firmware_identity_has_no_synthetic_strings(self):
+        from e80_usb_gadget import make_gadget
+        with patch('functionfs.gadget.Gadget') as gadget:
+            make_gadget(self.make_session(), 'dummy_udc.0', firmware_identity=True)
+        self.assertEqual(gadget.call_args.kwargs['lang_dict'], {})
+
+    def test_full_speed_set_before_function_start(self):
+        from e80_usb_gadget import make_gadget
+        with patch('functionfs.gadget.Gadget') as gadget:
+            make_gadget(self.make_session(), 'dummy_udc.0')
+        function = gadget.call_args.kwargs['config_list'][0]['function_list'][0]
+        with TemporaryDirectory() as directory:
+            root = Path(directory) / 'sn8-e80-lab'
+            path = root / 'functions/ffs.e80'
+            path.mkdir(parents=True)
+            (root / 'max_speed').write_text('super-speed')
+
+            def start(*args, **kwargs):
+                self.assertEqual((root / 'max_speed').read_text(), 'full-speed')
+
+            with patch('functionfs.gadget.ConfigFunctionFFS.start', side_effect=start) as parent:
+                function.start(str(path))
+            parent.assert_called_once_with(str(path))
 
     def test_class_specific_descriptor_serializes(self):
         import functionfs
@@ -192,6 +236,8 @@ class RealLoaderTest(unittest.TestCase):
         original = flash.copy()
         session = LoaderSession(flash, emulate_flash=True)
         session.enable()
+        session.request(0x21, 0x0a, 0, 0, 0)
+        self.assertFalse(session.failed)
         data = program_packet(0x2200, [0x1234] * 16, erase=True)
         session.request(0x21, 9, 0x307, 0, 64, data)
         self.assertEqual(session.cpu.flash[0x2200:0x2210], [0x1234] * 16)
