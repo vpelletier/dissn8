@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Experimental J90S bootloader -> FunctionFS -> dummy_hcd -> SPICE USB.
+"""Experimental J95 (SN8F22E84B) loader -> FunctionFS -> dummy_hcd -> SPICE USB.
 
 No physical USB access. Flash changes exist only in process memory.
 Linux owns standard enumeration; class requests execute the dumped loader.
@@ -161,7 +161,7 @@ def make_gadget(session, udc):
         bcdDevice=unpack_from('<H', device, 12)[0],
         lang_dict={0x409: {
             'manufacturer': 'SN8 emulator (virtual)',
-            'product': 'J90S bootloader LAB - virtual',
+            'product': 'J95 bootloader LAB - virtual',
             'serialnumber': 'SN8-E80-LAB',
         }},
         config_list=[{

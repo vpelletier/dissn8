@@ -100,12 +100,15 @@ class FunctionFSTest(unittest.TestCase):
         self.assertTrue(bytes(serialized).endswith(raw))
 
 
-@unittest.skipUnless(os.environ.get('SN8_E80B_DUMP'), 'Set SN8_E80B_DUMP')
+USB_DUMP = os.environ.get('SN8_USB_DUMP') or os.environ.get('SN8_E80B_DUMP')
+
+
+@unittest.skipUnless(USB_DUMP, 'Set SN8_USB_DUMP (J95 bridge) or SN8_E80B_DUMP')
 class RealLoaderTest(unittest.TestCase):
     def test_private_session_and_programming(self):
         from boot_probe import load
         from e80_bootloader import program_packet
-        flash = load(Path(os.environ['SN8_E80B_DUMP']))
+        flash = load(Path(USB_DUMP))
         original = flash.copy()
         session = LoaderSession(flash, emulate_flash=True)
         session.enable()
@@ -113,6 +116,10 @@ class RealLoaderTest(unittest.TestCase):
         session.request(0x21, 9, 0x307, 0, 64, data)
         self.assertEqual(session.cpu.flash[0x2200:0x2210], [0x1234] * 16)
         self.assertEqual(flash, original)
+        # Actual firmware GET_REPORT after a write, not a mocked echo.
+        reply = session.request(0xa1, 1, 0x307, 0, 64)
+        self.assertEqual(len(reply), 64)
+        self.assertEqual(reply[:40], data[:40])
         session.enable()
         self.assertEqual(session.cpu.flash[0x2200:0x2210], [0x1234] * 16)
 

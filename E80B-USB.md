@@ -1,8 +1,16 @@
-# Virtual J90S bootloader for virt-manager USB redirection
+# Virtual J95 bootloader for virt-manager USB redirection
 
 **Experimental integration scaffold, not a working end-to-end Bloody updater.**
 `e80_usb_gadget.py` exposes the dumped loader as a Linux virtual USB device.
 It does not open `/dev/bus/usb`, access a physical mouse, or save firmware.
+
+The bridge target is now **J95_memdump.txt**, with **SN8F22E84B** hardware
+identification supplied by the owner. It uses the existing E80B-family CPU
+model; selecting this dump does not enable unimplemented chip peripherals.
+The J95 raw 32768-byte flash SHA256 is
+`b1e380232e141b566acdfafb2aa693c9040ddc182c69f0068a067ea63867065f`.
+This is the dumped J95 loader, not automatically the older loader from the
+2018 J95 capture or a local firmware package.
 
 ```text
 Windows Bloody -> SPICE usbredir -> virt-manager client's libusb
@@ -24,9 +32,11 @@ This is not libvirt “Add Hardware -> USB Host Device”; do not configure both
 - Unsupported behavior stalls and logs a traceback; that session's class
   requests remain disabled until reconfiguration/reconnection. No fabricated
   replies, ROM wrapping, or undocumented ISP commands.
-- **GET_REPORT remains a blocker:** depending on firmware state it can encounter
-  uninitialized RAM or the previously observed out-of-range MOVC. Descriptor
-  discovery alone is not proof that Bloody can communicate successfully.
+- **GET_REPORT is sequence-dependent:** J95 SET_REPORT programming followed by
+  GET_REPORT succeeds in the offline bridge session. An unsolicited GET_REPORT
+  after descriptor enumeration still encounters uninitialized RAM. The earlier
+  out-of-range MOVC observation was from J90S, not established for this dump.
+  Descriptor discovery/readback alone is not proof of a complete Bloody flow.
 - Restart commands deliberately stall. Normal application execution, automatic
   PID switching, interrupt mouse reports, and a complete update are not implemented.
   The advertised interrupt endpoint is present but does not generate input.
@@ -36,7 +46,7 @@ This is not libvirt “Add Hardware -> USB Host Device”; do not configure both
   session invalidates the application marker in that private copy to force
   recovery. Exit discards everything. The input dump is never modified.
 - Product/serial strings are intentionally labelled **virtual / SN8-E80-LAB**;
-  VID:PID is firmware-derived (`09da:d022` for this J90S dump).
+  VID:PID is firmware-derived (`09da:d022` for this J95 dump).
 - Only an explicit `dummy_udc.*` with driver identity `dummy_udc` is accepted.
   No physical gadget controller is selected automatically.
 
@@ -45,11 +55,13 @@ This is not libvirt “Add Hardware -> USB Host Device”; do not configure both
 From this checkout:
 
 ```sh
-python e80_usb_gadget.py ../a4tech-bloody-secret/memdumps/J90S_memdump.txt --probe
+python e80_usb_gadget.py ../a4tech-bloody-secret/memdumps/J95_memdump.txt --probe
 ```
 
 This needs no FunctionFS package, kernel changes or VM. It should print the
 firmware descriptors and `09da:d022`.
+Its HID report descriptor is
+`0622ff0ae002a101850709a6150026ff007508953fb102c0`.
 
 ## 2. Prepare Linux (explicit administrator actions)
 
@@ -90,7 +102,7 @@ Start with programming disabled:
 
 ```sh
 sudo .venv-gadget/bin/python e80_usb_gadget.py \
-  ../a4tech-bloody-secret/memdumps/J90S_memdump.txt --udc dummy_udc.0
+  ../a4tech-bloody-secret/memdumps/J95_memdump.txt --udc dummy_udc.0
 ```
 
 For a later **in-memory programming** experiment, add `--emulate-flash`.
@@ -112,7 +124,7 @@ virtual USB device (typically distribution usbredir/polkit integration).
 
 1. Open the VM console.
 2. Choose **Virtual Machine -> Redirect USB device** (wording varies).
-3. Select **only the virtual J90S bootloader / SN8-E80-LAB**, after matching its
+3. Select **only the virtual J95 bootloader / SN8-E80-LAB**, after matching its
    bus/device and strings on Linux. Never select the real Bloody mouse.
 4. Check Windows Device Manager for the redirected HID and `VID_09DA&PID_D022`.
 5. Start Bloody and retain the gadget terminal log for the first failed request.
@@ -138,20 +150,22 @@ existing gadget rather than destroying possibly live state.
 
 ## Validation status
 
-Offline descriptor discovery and the session's private flash write/reconnect
-regression pass. Unit tests cover routing, descriptor caching, request limits,
+Offline J95 descriptor discovery and the session's private flash
+write/GET_REPORT/reconnect regression pass. Unit tests cover routing, descriptor caching, request limits,
 restart refusal, fault latching, and physical-controller rejection.
 Real FunctionFS 0.9.2 descriptor serialization and Gadget/Function construction
 were also checked without mounting or publishing a device.
-Run the full tests with the real dump:
+Run the full tests with J95 for the bridge and J90S for its existing CPU/USB
+integration regressions (these are separate inputs, not a renamed fixture):
 
 ```sh
-SN8_E80B_DUMP=../a4tech-bloody-secret/memdumps/J90S_memdump.txt \
+# SN8_E80B_DUMP=../a4tech-bloody-secret/memdumps/J90S_memdump.txt \
+SN8_USB_DUMP=../a4tech-bloody-secret/memdumps/J95_memdump.txt \
   uv run --no-project --with ply --with functionfs==0.9.2 python -m unittest discover
 ```
 
 **Not yet validated:** privileged FunctionFS publication, Linux host enumeration,
 SPICE redirection, Windows detection, or interaction with Bloody. The development
 session did not load modules, mount filesystems, access a physical USB device,
-or change VM configuration. Capture those stages incrementally; a live J90S
+or change VM configuration. Capture those stages incrementally; a live matching J95
 capture is still needed to resolve ambiguous firmware/SIE behavior.
