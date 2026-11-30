@@ -143,6 +143,38 @@ be restarted rather than skipping its failed instruction on reconfiguration.
 The bridge uses functional instruction budgets, not real-time chip timing.
 Suspend/wake and an attached motion sensor are not implemented.
 
+### Unwritten USB FIFO tail during application-mode programming
+
+The captured updated firmware writes only **16 bytes at 0550..055F**, but
+arms EP3 with a **64-byte** count. Its remaining 48 bytes, 0560..058F, were
+never initialized. Full application replay reproduces the live failure at
+**PC 021B**, after captured frame 2843 (the last control request printed live
+can differ because of scheduling). A USB power-on SRAM value is not established
+by the manual or by the recorded control replies.
+
+To provide an explicit deterministic lab initial state, append:
+
+```sh
+--usb-ram-initial-byte 0x00
+```
+
+This seeds **only USB SRAM 0500..05FF at simulated CPU cold reset**. It is
+logged as an assumption, preserved as configuration across the flash/reset
+handoff, and can be any byte, e.g. `0xa5`. Firmware/host writes replace that
+initial state normally; USB bus reset and RAM-enable toggles do not reseed it.
+General RAM remains strict. This is not a silicon reset-value claim, an on-read
+fallback, packet truncation or response-specific padding. Packet length remains
+the firmware's 64 bytes, and interrupt ACK still requires Linux completion.
+
+Without the option the SRAM remains unknown; the bridge now identifies the
+endpoint/range, suggests the explicit option and latches the fault rather than
+silently filling bytes. Full offline application replay with the option matches
+all **506 recorded controls/replies** and **235 application program reports**,
+including the settings/profile data written after loader programming.
+Two internal settings commits at 3E00 are checked for erase/program shape and
+erased tail; their eight data words are not independently supplied by PCAP.
+Interrupt padding and live SPICE/Windows behavior remain unvalidated.
+
 ## 2. Prepare Linux (explicit administrator actions)
 
 Required: a kernel with `CONFIG_USB_DUMMY_HCD`, `CONFIG_USB_CONFIGFS`, and

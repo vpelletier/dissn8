@@ -200,6 +200,14 @@ class EP0:
         self._check(endpoint, 'in')
         length = self.cpu.read(0xd6 + 2 * endpoint)
         start = self._fifo(endpoint, length)
+        unknown = [address for address in range(start, start + length)
+                   if self.cpu.ram[address] is None]
+        if unknown:
+            raise UnsupportedHardware(
+                'EP%i IN FIFO %#x..%#x includes %i uninitialized USB SRAM bytes '
+                '(first %#x) at PC %#x; supply --usb-ram-initial-byte 0x00 '
+                '(or another byte) only as an explicit power-on state assumption' %
+                (endpoint, start, start + length - 1, len(unknown), unknown[0], self.cpu.pc))
         return bytes(self.cpu.read(start + offset) for offset in range(length))
 
     def complete_in(self, endpoint, expected):
@@ -217,7 +225,12 @@ class EP0:
 
 class SN8F22E80B(SN8):
     """Bootloader-focused family target, not an exact package identification."""
-    def __init__(self, flash_file, *, emulate_flash=False, high_clock_divider=None):
+    def __init__(self, flash_file, *, emulate_flash=False, high_clock_divider=None,
+                 usb_ram_initial_byte=None):
+        if usb_ram_initial_byte is not None and (
+                not isinstance(usb_ram_initial_byte, int) or not 0 <= usb_ram_initial_byte <= 255):
+            raise ValueError('Expected usb_ram_initial_byte 0..255 or None')
+        self.usb_ram_initial_byte = usb_ram_initial_byte
         if high_clock_divider is not None and high_clock_divider not in (1, 2, 4, 8):
             raise ValueError('Expected high_clock_divider 1, 2, 4, 8 or None')
         # Manual 2.5.1: Fcpu = Fhosc / High_Fcpu code option. Its flash
@@ -257,6 +270,10 @@ class SN8F22E80B(SN8):
         self._tc1_phase = 0
         # Undefined RAM/working-register power-on values remain undefined.
         self.ram[:] = [None] * len(self.ram)
+        if self.usb_ram_initial_byte is not None:
+            # An explicit environment-provided initial state, NOT a hardware
+            # reset-value claim or an on-read fallback. CPU RAM remains strict.
+            self.ram[0x500:0x600] = [self.usb_ram_initial_byte] * 256
         for address in set(REGISTERS.values()):
             self.ram[address] = 0
         for address in range(0x80, 0x86):

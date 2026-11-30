@@ -281,6 +281,14 @@ class ApplicationTest(unittest.TestCase):
         session.cpu.usb.complete_in.assert_not_called()
         function.pump()  # No duplicate while the first AIO transfer is pending.
         endpoints[0x81].submit.assert_called_once()
+        endpoints[0x81].pending = False
+        session.cpu.usb.peek_in.side_effect = UnsupportedHardware('uninitialized USB SRAM')
+        with self.assertLogs('e80-gadget', level='ERROR') as logs:
+            with self.assertRaisesRegex(UnsupportedHardware, 'uninitialized'):
+                function.pump()
+        self.assertTrue(session.failed)
+        self.assertIn('application CPU fault latched', '\n'.join(logs.output))
+        endpoints[0x81].submit.assert_called_once()  # No invented packet was queued.
 
 
 if __name__ == '__main__':

@@ -10,12 +10,23 @@ from unittest.mock import Mock, call, patch
 
 from e80_usb_gadget import (
     LoaderSession, validate_udc, handle_setup, configure_full_speed, parse_gpio_input,
+    parse_usb_ram_initial_byte,
 )
 from sn8.simsn8 import EndpointStall
 from sn8.simsn8e80 import UnsupportedHardware
 
 
 class GPIOInputOptionTest(unittest.TestCase):
+    def test_usb_ram_initial_byte_parser_and_validation(self):
+        for text, expected in (('0x00', 0), ('0xa5', 165), ('255', 255)):
+            self.assertEqual(parse_usb_ram_initial_byte(text), expected)
+        for text in ('-1', '256', '0x100', 'unknown', '1.5'):
+            with self.assertRaises(argparse.ArgumentTypeError):
+                parse_usb_ram_initial_byte(text)
+        for value in (-1, 256, '0', 1.5):
+            with self.assertRaisesRegex(ValueError, 'usb_ram_initial_byte'):
+                LoaderSession([], usb_ram_initial_byte=value)
+
     def test_unknown_boot_mode_rejected_before_loading_firmware(self):
         with self.assertRaisesRegex(ValueError, 'boot_mode'):
             LoaderSession([], boot_mode='pretend-app')
@@ -382,7 +393,7 @@ class WorkshopCaptureTest(unittest.TestCase):
                        ('P0.0=1', 'P0.3=1', 'P2.0=1', 'P5.4=1', 'P5.5=1')]
         with self.assertLogs('e80-gadget') as logs:
             session = self.session(emulate_flash=True, gpio_inputs=assumptions,
-                                   high_clock_divider=4)
+                                   high_clock_divider=4, usb_ram_initial_byte=0xa5)
             session.cpu.flash[0x100] = 0xa4a4
             original = session.cpu.flash.copy()
             session.request(0x21, 9, 0x307, 0, 64, bytes([7]) + bytes(63))
@@ -393,6 +404,8 @@ class WorkshopCaptureTest(unittest.TestCase):
         self.assertEqual(session.cpu._gpio_inputs[5][1] & 0x30, 0x30)
         self.assertEqual(session.cpu.high_clock_divider, 4)
         self.assertEqual(session.cpu.TC1M, 0xa4)
+        self.assertEqual(session.cpu.usb_ram_initial_byte, 0xa5)
+        self.assertEqual(session.cpu.ram[0x560:0x590], [0xa5] * 48)
         self.assertEqual(session.phase, 'application')
         self.assertEqual(session.device[8:12], bytes.fromhex('da09451d'))
         self.assertFalse(session.failed)

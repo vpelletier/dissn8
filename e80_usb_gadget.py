@@ -35,17 +35,34 @@ def parse_gpio_input(text):
     return port, pin, value
 
 
+def parse_usb_ram_initial_byte(text):
+    try:
+        value = int(text, 0)
+    except ValueError:
+        raise argparse.ArgumentTypeError('Expected a USB SRAM initial byte, e.g. 0x00 or 0xa5') from None
+    if not 0 <= value <= 255:
+        raise argparse.ArgumentTypeError('USB SRAM initial byte must be 0..255')
+    return value
+
+
 class LoaderSession:
     """One private flash instance; transport faults latch until reconnect."""
 
     def __init__(self, flash, *, emulate_flash=False, gpio_inputs=(), boot_mode='loader',
-                 high_clock_divider=None):
+                 high_clock_divider=None, usb_ram_initial_byte=None):
         if boot_mode not in ('loader', 'normal'):
             raise ValueError('Expected boot_mode loader or normal')
         self.boot_mode = boot_mode
         if high_clock_divider is not None and high_clock_divider not in (1, 2, 4, 8):
             raise ValueError('Expected high_clock_divider 1, 2, 4, 8 or None')
         self.high_clock_divider = high_clock_divider
+        if usb_ram_initial_byte is not None and (
+                not isinstance(usb_ram_initial_byte, int) or not 0 <= usb_ram_initial_byte <= 255):
+            raise ValueError('Expected usb_ram_initial_byte 0..255 or None')
+        self.usb_ram_initial_byte = usb_ram_initial_byte
+        if usb_ram_initial_byte is not None:
+            LOG.warning('Explicit simulated USB SRAM power-on byte 0x%02x '
+                        '(not a measured hardware reset value)', usb_ram_initial_byte)
         if high_clock_divider is not None:
             LOG.warning('Explicit simulated High_Fcpu=Fhosc/%i '
                         '(code-option encoding not established)', high_clock_divider)
@@ -89,7 +106,8 @@ class LoaderSession:
             raise ValueError('Normal boot requires a fresh normal-mode session')
         self.cpu = SN8F22E80B(BytesIO(pack('<16384H', *self.flash)),
                              emulate_flash=self.emulate_flash,
-                             high_clock_divider=self.high_clock_divider)
+                             high_clock_divider=self.high_clock_divider,
+                             usb_ram_initial_byte=self.usb_ram_initial_byte)
         self._apply_initial_inputs()
         LOG.info('Normal boot from reset vector; ROM 0100 marker %04x left unchanged',
                  self.flash[0x100])
@@ -115,7 +133,8 @@ class LoaderSession:
         self.host = None
         self.cpu = SN8F22E80B(BytesIO(pack('<16384H', *self.flash)),
                              emulate_flash=self.emulate_flash,
-                             high_clock_divider=self.high_clock_divider)
+                             high_clock_divider=self.high_clock_divider,
+                             usb_ram_initial_byte=self.usb_ram_initial_byte)
         self.cpu._gpio_inputs = board_inputs
 
         self._run_reset(max_steps)
@@ -244,7 +263,8 @@ class LoaderSession:
         # Retain flash across reconnects, but always enter the loader. A real
         # application/restart lifecycle is deliberately NOT emulated here.
         self.flash[0x100] &= 0xff00
-        self.cpu, _ = boot(self.flash, 0x26, emulate_flash=self.emulate_flash)
+        self.cpu, _ = boot(self.flash, 0x26, emulate_flash=self.emulate_flash,
+                           usb_ram_initial_byte=self.usb_ram_initial_byte)
         self.cpu.high_clock_divider = self.high_clock_divider
         if board_inputs is not None:
             self.cpu._gpio_inputs = board_inputs
@@ -481,6 +501,11 @@ def make_gadget(session, udc, *, firmware_identity=True):
                     continue
                 except EndpointStall:
                     raise UnsupportedHardware('Firmware interrupt endpoint STALL needs Linux halt support')
+                except (UnsupportedHardware, ValueError, IndexError):
+                    session.failed = True
+                    LOG.exception('Interrupt EP%i snapshot failed; application CPU fault latched',
+                                  address & 15)
+                    raise
                 endpoint.pending = True
                 endpoint.pending_epoch = session.usb_epoch
                 try:
@@ -548,6 +573,8 @@ def main():
                         help='Force recovery in private flash, or boot unmodified flash normally')
     parser.add_argument('--high-clock-divider', type=int, choices=(1, 2, 4, 8),
                         help='Explicit High_Fcpu=Fhosc/N assumption; required for Fhosc timers')
+    parser.add_argument('--usb-ram-initial-byte', type=parse_usb_ram_initial_byte, metavar='0x00',
+                        help='Explicit USB SRAM power-on byte (default: unknown); not a hardware reset value')
     parser.add_argument('--gpio-input', action='append', type=parse_gpio_input, default=[],
                         metavar='P0.0=1',
                         help='Explicit static external GPIO drive (repeatable; unverified board assumption)')
@@ -562,7 +589,8 @@ def main():
     try:
         session = LoaderSession(load(args.dump), emulate_flash=args.emulate_flash,
                                 gpio_inputs=args.gpio_input, boot_mode=args.boot_mode,
-                                high_clock_divider=args.high_clock_divider)
+                                high_clock_divider=args.high_clock_divider,
+                                usb_ram_initial_byte=args.usb_ram_initial_byte)
     except ValueError as exc:
         parser.error(str(exc))
     if args.boot_mode == 'normal':

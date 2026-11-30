@@ -14,8 +14,9 @@ from boot_probe import load
 from sn8.simsn8e80 import SN8F22E80B, BootloaderHost
 
 
-def boot(flash, target, max_steps=10000, *, emulate_flash=False):
-    cpu = SN8F22E80B(BytesIO(pack('<16384H', *flash)), emulate_flash=emulate_flash)
+def boot(flash, target, max_steps=10000, *, emulate_flash=False, usb_ram_initial_byte=None):
+    cpu = SN8F22E80B(BytesIO(pack('<16384H', *flash)), emulate_flash=emulate_flash,
+                   usb_ram_initial_byte=usb_ram_initial_byte)
     for steps in range(max_steps):
         if cpu.pc == target:
             return cpu, steps
