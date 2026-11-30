@@ -150,6 +150,11 @@ existing gadget rather than destroying possibly live state.
 
 ## Validation status
 
+No-data OUT requests (including unsupported HID SET_IDLE) are validated before
+the FunctionFS status ACK. Unsupported requests still stall; SET_IDLE is not
+silently acknowledged or emulated. A cancelled/replaced EP0 request (`ESRCH`)
+is logged rather than retried or treated as an emulator fault.
+
 Offline J95 descriptor discovery and the session's private flash
 write/GET_REPORT/reconnect regression pass. Unit tests cover routing, descriptor caching, request limits,
 restart refusal, fault latching, and physical-controller rejection.

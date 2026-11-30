@@ -1,11 +1,13 @@
 import os
+import errno
 import importlib.util
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import Mock
+import warnings
+from unittest.mock import Mock, call
 
-from e80_usb_gadget import LoaderSession, validate_udc
+from e80_usb_gadget import LoaderSession, validate_udc, handle_setup
 from sn8.simsn8 import EndpointStall
 from sn8.simsn8e80 import UnsupportedHardware
 
@@ -64,6 +66,62 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(self.session.host.controlRead.call_count, 1)
 
 
+class SetupTest(unittest.TestCase):
+    def setUp(self):
+        self.session = Mock()
+        self.ep0 = Mock()
+
+    def test_set_idle_stalls_without_premature_status_ack(self):
+        self.session.request.side_effect = EndpointStall()
+        with self.assertLogs('e80-gadget', level='WARNING'):
+            handle_setup(self.session, self.ep0, 0x21, 0x0a, 0, 0, 0)
+        self.ep0.read.assert_not_called()
+        self.ep0.write.assert_not_called()
+        self.ep0.halt.assert_called_once_with(0x21)
+        self.session.request.assert_called_once_with(0x21, 0x0a, 0, 0, 0, b'')
+
+    def test_successful_no_data_out_is_validated_before_ack(self):
+        events = Mock()
+        events.attach_mock(self.session, 'session')
+        events.attach_mock(self.ep0, 'ep0')
+        handle_setup(self.session, self.ep0, 0x21, 0x0a, 0, 0, 0)
+        self.assertEqual(events.mock_calls, [
+            call.session.request(0x21, 0x0a, 0, 0, 0, b''), call.ep0.read(0),
+        ])
+
+    def test_out_payload_is_read_before_dispatch(self):
+        data = bytes([7, 1]) + bytes(62)
+        self.ep0.read.return_value = data
+        handle_setup(self.session, self.ep0, 0x21, 9, 0x307, 0, 64)
+        self.ep0.read.assert_called_once_with(64)
+        self.session.request.assert_called_once_with(0x21, 9, 0x307, 0, 64, data)
+        self.ep0.write.assert_not_called()
+
+    def test_in_reply_is_written(self):
+        self.session.request.return_value = b'reply'
+        handle_setup(self.session, self.ep0, 0xa1, 1, 0x307, 0, 64)
+        self.ep0.read.assert_not_called()
+        self.ep0.write.assert_called_once_with(b'reply')
+
+    def test_cancelled_halt_is_not_retried(self):
+        self.session.request.side_effect = EndpointStall()
+        self.ep0.halt.side_effect = ProcessLookupError(errno.ESRCH, 'No such process')
+        with self.assertLogs('e80-gadget'):
+            handle_setup(self.session, self.ep0, 0x21, 0x0a, 0, 0, 0)
+        self.ep0.halt.assert_called_once()
+
+    def test_cancelled_read_is_not_dispatched(self):
+        self.ep0.read.side_effect = ProcessLookupError(errno.ESRCH, 'No such process')
+        handle_setup(self.session, self.ep0, 0x21, 9, 0x307, 0, 64)
+        self.session.request.assert_not_called()
+        self.ep0.halt.assert_not_called()
+
+    def test_other_io_errors_are_not_hidden(self):
+        self.ep0.read.side_effect = OSError(errno.EIO, 'I/O error')
+        with self.assertRaises(OSError):
+            handle_setup(self.session, self.ep0, 0x21, 9, 0x307, 0, 64)
+
+
 class ControllerTest(unittest.TestCase):
     def test_physical_or_path_names_rejected(self):
         for name in ('', '20980000.usb', '../dummy_udc.0', '/dummy_udc.0'):
@@ -95,7 +153,9 @@ class FunctionFSTest(unittest.TestCase):
         import functionfs.ch9
         from e80_usb_gadget import descriptor_list
         raw = bytes.fromhex('090400000103000000092100010001221800070581031000ff')
-        descriptors = descriptor_list(raw, functionfs)
+        with warnings.catch_warnings():
+            warnings.simplefilter('error', DeprecationWarning)
+            descriptors = descriptor_list(raw, functionfs)
         serialized = functionfs.getDescsV2(0, fs_list=descriptors)
         self.assertTrue(bytes(serialized).endswith(raw))
 

@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env python
 """Experimental J95 (SN8F22E84B) loader -> FunctionFS -> dummy_hcd -> SPICE USB.
 
 No physical USB access. Flash changes exist only in process memory.
@@ -6,6 +6,7 @@ Linux owns standard enumeration; class requests execute the dumped loader.
 """
 import argparse
 import ctypes
+import errno
 import functools
 import logging
 from pathlib import Path
@@ -89,6 +90,33 @@ def validate_udc(name, root=Path('/sys/class/udc')):
         raise ValueError('UDC is not backed by the dummy_udc driver: %s' % driver)
 
 
+def handle_setup(session, ep0, request_type, request, value, index, length):
+    """Decide no-data OUT requests before completing their status stage."""
+    LOG.info('SETUP %02x %02x %04x %04x %i',
+             request_type, request, value, index, length)
+    try:
+        try:
+            is_in = bool(request_type & 0x80)
+            # In FunctionFS read(0) ACKs a no-data OUT request. Doing it before
+            # validation makes a subsequent halt fail with ESRCH.
+            data = ep0.read(length) if not is_in and length else b''
+            reply = session.request(request_type, request, value, index, length, data)
+            if is_in:
+                ep0.write(reply)
+            elif not length:
+                ep0.read(0)
+        except EndpointStall:
+            LOG.warning('STALL')
+            ep0.halt(request_type)
+    except OSError as exc:
+        # Host cancellation/replacement can race either data I/O or a stall.
+        # FunctionFS ESRCH means there is no longer a pending setup request;
+        # propagating it makes FunctionFS try to halt the same request again.
+        if exc.errno != errno.ESRCH:
+            raise
+        LOG.info('EP0 request no longer pending (host cancellation/replacement)')
+
+
 def descriptor_list(raw, functionfs):
     result = []
     while raw:
@@ -102,6 +130,7 @@ def descriptor_list(raw, functionfs):
         elif kind == 0x21:
             # FunctionFS accepts class-specific descriptors as opaque bytes.
             class HIDDescriptor(functionfs.USBDescriptorHeader):
+                _layout_ = 'ms'
                 _pack_ = 1
                 _fields_ = [('body', ctypes.c_uint8 * (size - 2))]
             cls = HIDDescriptor
@@ -131,16 +160,7 @@ def make_gadget(session, udc):
             super().onDisable()
 
         def onSetup(self, request_type, request, value, index, length):
-            LOG.info('SETUP %02x %02x %04x %04x %i',
-                     request_type, request, value, index, length)
-            try:
-                data = b'' if request_type & 0x80 else self.ep0.read(length)
-                reply = session.request(request_type, request, value, index, length, data)
-                if request_type & 0x80:
-                    self.ep0.write(reply)
-            except EndpointStall:
-                LOG.warning('STALL')
-                self.ep0.halt(request_type)
+            handle_setup(session, self.ep0, request_type, request, value, index, length)
 
     descriptors = descriptor_list(session.config[9:], functionfs)
     high_speed = descriptor_list(session.config[9:], functionfs)
