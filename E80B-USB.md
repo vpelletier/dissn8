@@ -43,9 +43,11 @@ This is not libvirt “Add Hardware -> USB Host Device”; do not configure both
   gadget teardown and a functional cold reset with the **programmed flash and
   marker preserved**. This is not watchdog-timing emulation. Invalid markers
   re-enter recovery; valid markers enter the application.
-  Application startup currently stops at unsupported GPIO register **P0W
-  (0x9B)**, before EP0 initialization completes: PC **0x1B03** in the original
-  J95 dump, **0x1B52** after replaying the supplied Workshop update.
+  P0W/P1W wake-enable storage is now supported. Application startup currently
+  stops at GPIO data register **P0 (0xA5)**, before EP0 initialization completes:
+  PC **0x1B06** in the original J95 dump, **0x1B55** after replaying the supplied
+  Workshop update. GPIO pin data, peripheral connections and wake events are
+  not yet modeled.
   No application PID is synthesized. The gadget is detached before this failure,
   and the process exits with an explicit error. Application USB, automatic PID
   switching, interrupt mouse reports and a complete update remain unimplemented.

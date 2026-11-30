@@ -95,6 +95,41 @@ class E80BTest(unittest.TestCase):
         cpu.WDTR = 0x5a
         self.assertEqual(cpu.watchdog_clears, 1)
 
+    def test_gpio_wakeup_configuration_reset_and_readback(self):
+        cpu = cpu_for()
+        self.assertEqual(cpu.P0W, 0)
+        self.assertEqual(cpu.P1W, 0)
+        for value in range(256):
+            cpu.P0W = value
+            cpu.P1W = value
+            self.assertEqual(cpu.read(0x9b), value)
+            self.assertEqual(cpu.read(0x9c), value & 0xbf)
+        cpu.reset()
+        self.assertEqual(cpu.P0W, 0)
+        self.assertEqual(cpu.P1W, 0)
+
+    def test_gpio_wakeup_configuration_does_not_invent_pin_events(self):
+        cpu = cpu_for()
+        cpu.P0W = 0xff
+        cpu.P1W = 0xff
+        self.assertEqual(cpu.INTRQ0, 0)
+        self.assertEqual(cpu.INTRQ1, 0)
+        with self.assertRaises(UnsupportedHardware):
+            cpu.wake()
+
+    def test_gpio_wakeup_bit_instructions(self):
+        flash = image()
+        flash[:4] = [0x6a9b, 0x629b, 0x6e9c, 0x6f9c]
+        cpu = cpu_for(flash)
+        cpu.step()  # B0BSET P0W.2
+        self.assertEqual(cpu.P0W, 4)
+        cpu.step()  # B0BCLR P0W.2
+        self.assertEqual(cpu.P0W, 0)
+        cpu.step()  # B0BSET P1W.6 (reserved)
+        self.assertEqual(cpu.P1W, 0)
+        cpu.step()  # B0BSET P1W.7
+        self.assertEqual(cpu.P1W, 0x80)
+
     def test_flash_commands_always_fail_without_modifying_flash(self):
         cpu = cpu_for()
         original = cpu.flash.copy()

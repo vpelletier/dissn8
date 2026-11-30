@@ -340,12 +340,14 @@ class WorkshopCaptureTest(unittest.TestCase):
         original = session.cpu.flash.copy()
         session.request(0x21, 9, 0x307, 0, 64, bytes([7]) + bytes(63))
         with self.assertLogs('e80-gadget', level='ERROR') as logs:
-            with self.assertRaisesRegex(UnsupportedHardware, 'register 0x9b'):
+            with self.assertRaisesRegex(UnsupportedHardware, 'register 0xa5'):
                 session.cold_restart()
         self.assertIn('application-starting', '\n'.join(logs.output))
         self.assertEqual(session.cpu.flash, original)
         self.assertEqual(session.cpu.flash[0x100], 0xa4a4)
-        self.assertEqual(session.cpu.pc, 0x1b03)
+        self.assertEqual(session.cpu.pc, 0x1b06)
+        self.assertEqual(session.cpu.P0W, 0)
+        self.assertEqual(session.cpu.P1W, 0)
         self.assertTrue(session.failed)
         self.assertFalse(session.restart_pending)
 
