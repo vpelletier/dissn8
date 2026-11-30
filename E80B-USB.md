@@ -50,6 +50,10 @@ This is not libvirt “Add Hardware -> USB Host Device”; do not configure both
   the supplied Workshop update. The bit-test instruction increments PC before
   sampling, so these are one word after the failing instructions.
   No board input levels, peripheral responses or wake events are invented.
+  Repeatable **`--gpio-input P0.0=1`** options explicitly supply static external
+  pin levels for an experimental board configuration. They are logged as
+  unverified assumptions and survive cold reset/reconfiguration. Conflicting
+  assignments and nonexistent pins are rejected.
   No application PID is synthesized. The gadget is detached before this failure,
   and the process exits with an explicit error. Application USB, automatic PID
   switching, interrupt mouse reports and a complete update remain unimplemented.
@@ -196,6 +200,26 @@ and virtual loader (USBView or USB Device Tree Viewer exports). VID/PID equality
 does not establish equality of HID usages, interface paths, descriptors or driver
 state. A report-descriptor request of 88 bytes does not mean the device must
 return 88 bytes: it returns its actual 24-byte report descriptor as a short read.
+
+### Get past the unspecified GPIO input (experimental)
+
+Use the offline replay first. Append these options to its `--restart-probe` command:
+
+```sh
+--gpio-input P0.0=1 --gpio-input P0.3=1 --gpio-input P2.0=1 \
+--gpio-input P5.4=1 --gpio-input P5.5=1
+```
+
+These are **declared lab inputs, not measured mouse wiring**. They get the
+captured updated image past GPIO startup to unmodeled **TC1M (00BC)** at PC
+**0851**; application USB is still not ready. Without overrides, unknown inputs
+remain errors rather than silently becoming high or low.
+
+The same options are accepted by `e80_usb_gadget.py` alongside
+`--udc dummy_udc.0 --emulate-flash`. Do not repeat live flashing merely to
+rediscover the timer blocker: offline replay is sufficient for the next work.
+For hardware-faithful pin values we need board routing/pull-resistor evidence or
+electrical measurements, not another USB capture.
 
 ## Stop / cleanup
 

@@ -1,4 +1,5 @@
 import os
+import argparse
 import errno
 import importlib.util
 from pathlib import Path
@@ -7,9 +8,28 @@ import unittest
 import warnings
 from unittest.mock import Mock, call, patch
 
-from e80_usb_gadget import LoaderSession, validate_udc, handle_setup, configure_full_speed
+from e80_usb_gadget import (
+    LoaderSession, validate_udc, handle_setup, configure_full_speed, parse_gpio_input,
+)
 from sn8.simsn8 import EndpointStall
 from sn8.simsn8e80 import UnsupportedHardware
+
+
+class GPIOInputOptionTest(unittest.TestCase):
+    def test_pin_assignment_parser(self):
+        self.assertEqual(parse_gpio_input('P0.0=1'), (0, 0, 1))
+        self.assertEqual(parse_gpio_input('P2.0=0'), (2, 0, 0))
+        self.assertEqual(parse_gpio_input('P5.6=1'), (5, 6, 1))
+
+    def test_invalid_pin_assignments_rejected(self):
+        for text in ('P5.7=1', 'P3.0=1', 'P0.8=1', 'P0.0=2', 'P0=1', '0.0=1'):
+            with self.subTest(text=text):
+                with self.assertRaises(argparse.ArgumentTypeError):
+                    parse_gpio_input(text)
+
+    def test_conflicting_assignments_rejected_before_loading_firmware(self):
+        with self.assertRaisesRegex(ValueError, 'Conflicting GPIO'):
+            LoaderSession([], gpio_inputs=[(0, 0, 1), (0, 0, 0)])
 
 
 class SessionTest(unittest.TestCase):
@@ -352,6 +372,21 @@ class WorkshopCaptureTest(unittest.TestCase):
         self.assertEqual(session.cpu.P1W, 0)
         self.assertTrue(session.failed)
         self.assertFalse(session.restart_pending)
+
+    def test_explicit_lab_inputs_survive_restart_and_pass_gpio_startup(self):
+        assumptions = [parse_gpio_input(text) for text in
+                       ('P0.0=1', 'P0.3=1', 'P2.0=1', 'P5.4=1', 'P5.5=1')]
+        with self.assertLogs('e80-gadget') as logs:
+            session = self.session(emulate_flash=True, gpio_inputs=assumptions)
+            session.cpu.flash[0x100] = 0xa4a4
+            original = session.cpu.flash.copy()
+            session.request(0x21, 9, 0x307, 0, 64, bytes([7]) + bytes(63))
+            with self.assertRaisesRegex(UnsupportedHardware, 'register 0xbc'):
+                session.cold_restart()
+        self.assertIn('not established by USB capture', '\n'.join(logs.output))
+        self.assertEqual(session.cpu.flash, original)
+        self.assertEqual(session.cpu._gpio_inputs[0][1] & 9, 9)
+        self.assertEqual(session.cpu._gpio_inputs[5][1] & 0x30, 0x30)
 
 
 if __name__ == '__main__':

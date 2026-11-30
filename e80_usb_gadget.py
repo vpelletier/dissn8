@@ -11,6 +11,7 @@ import functools
 import logging
 from io import BytesIO
 from pathlib import Path
+import re
 import select
 import signal
 from struct import pack, unpack_from
@@ -23,10 +24,29 @@ from sn8.simsn8e80 import BootloaderHost, SN8F22E80B, UnsupportedHardware
 LOG = logging.getLogger('e80-gadget')
 
 
+def parse_gpio_input(text):
+    """An explicit board-input assumption, not a firmware/register override."""
+    match = re.fullmatch(r'P([01245])\.([0-7])=([01])', text)
+    if not match:
+        raise argparse.ArgumentTypeError('Expected P<port>.<pin>=0|1, e.g. P0.0=1')
+    port, pin, value = map(int, match.groups())
+    if port == 5 and pin == 7:
+        raise argparse.ArgumentTypeError('P5.7 does not exist')
+    return port, pin, value
+
+
 class LoaderSession:
     """One private flash instance; transport faults latch until reconnect."""
 
-    def __init__(self, flash, *, emulate_flash=False):
+    def __init__(self, flash, *, emulate_flash=False, gpio_inputs=()):
+        self.initial_gpio_inputs = {}
+        for port, pin, value in gpio_inputs:
+            # Validate API callers as strictly as the CLI.
+            parse_gpio_input('P%i.%i=%i' % (port, pin, value))
+            key = port, pin
+            if key in self.initial_gpio_inputs and self.initial_gpio_inputs[key] != value:
+                raise ValueError('Conflicting GPIO inputs for P%i.%i' % key)
+            self.initial_gpio_inputs[key] = value
         # Descriptor discovery uses a separate CPU: Linux subsequently serves
         # these descriptors, not the firmware's EP0 state machine.
         _, self.device, self.config, self.report = enumerate_loader(flash)
@@ -90,6 +110,11 @@ class LoaderSession:
         self.cpu, _ = boot(self.flash, 0x26, emulate_flash=self.emulate_flash)
         if board_inputs is not None:
             self.cpu._gpio_inputs = board_inputs
+        else:
+            for (port, pin), value in self.initial_gpio_inputs.items():
+                self.cpu.set_gpio_inputs(port, value << pin, 1 << pin)
+                LOG.warning('Explicit simulated board input P%i.%i=%i '
+                            '(not established by USB capture)', port, pin, value)
         self.host = BootloaderHost(self.cpu)
         self.host.reset()
         self.host.controlWrite(0, 5, 1, 0, b'')
@@ -278,6 +303,9 @@ def main():
                         help='Allow documented ISP commands in private RAM flash only')
     parser.add_argument('--probe', action='store_true',
                         help='Discover descriptors offline; no root/FunctionFS needed')
+    parser.add_argument('--gpio-input', action='append', type=parse_gpio_input, default=[],
+                        metavar='P0.0=1',
+                        help='Explicit static external GPIO drive (repeatable; unverified board assumption)')
     identity = parser.add_mutually_exclusive_group()
     identity.add_argument('--firmware-identity', dest='firmware_identity',
                           action='store_true', default=True,
@@ -286,7 +314,11 @@ def main():
                           help='Experimental A4Tech naming override; prevents observed Bloody detection')
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format='%(levelname)s %(message)s')
-    session = LoaderSession(load(args.dump), emulate_flash=args.emulate_flash)
+    try:
+        session = LoaderSession(load(args.dump), emulate_flash=args.emulate_flash,
+                                gpio_inputs=args.gpio_input)
+    except ValueError as exc:
+        parser.error(str(exc))
     vid, pid = unpack_from('<HH', session.device, 8)
     print('Firmware bootloader %04x:%04x; flash is private/in-memory only' % (vid, pid),
           flush=True)
