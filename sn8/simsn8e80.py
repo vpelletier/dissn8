@@ -44,6 +44,7 @@ REGISTERS = {
     'P0M': 0xa0, 'P1M': 0xa1, 'P2M': 0xa2, 'P4M': 0xa3, 'P5M': 0xa4,
     'P0': 0xa5, 'P1': 0xa6, 'P2': 0xa7, 'P4': 0xa8, 'P5': 0xa9,
     'P0UR': 0xaa, 'P1UR': 0xab, 'P2UR': 0xac, 'P4UR': 0xad, 'P5UR': 0xae,
+    'T1M': 0xb5, 'T1C_L': 0xb6, 'T1C_H': 0xb7,
     'TC1M': 0xbc, 'TC1C': 0xbd, 'TC1R': 0xbe, 'TC1D': 0xbf,
     'PECMD': 0xaf, 'UDA': 0xcc, 'USTATUS': 0xcd, 'USTATUS1': 0xce,
     'USB_INT_EN': 0xcf, 'EP_ACK': 0xd0, 'EP_NAK': 0xd1,
@@ -81,8 +82,9 @@ GPIO_WRITE_MASKS = {
 BITS = {
     'FZ': (0x86, 0), 'FDC': (0x86, 1), 'FC': (0x86, 2),
     'FGIE': (0xef, 7), 'FUDE': (0xcc, 7),
-    'FUSBIRQ': (0x97, 4), 'FEP0OUT': (0xcd, 0),
-    'FEP0IN': (0xcd, 1), 'FEP0SETUP': (0xcd, 2),
+    'FUSBIRQ': (0x97, 4), 'FT1IRQ': (0x98, 0), 'FT1ENB': (0xb5, 7),
+    'FEP0OUT': (0xcd, 0), 'FEP0IN': (0xcd, 1), 'FEP0SETUP': (0xcd, 2),
+    'FSUSPEND': (0xce, 0),
 }
 
 
@@ -108,6 +110,16 @@ class EP0:
         self._enabled(endpoint=False)
         self.cpu.ram[REGISTERS['UDA']] &= 0x80
         self._event(REGISTERS['USTATUS1'], 0x02, 0x04)
+
+    def bus_suspend(self):
+        self._enabled(endpoint=False)
+        self.cpu._usb_suspended = True
+        self._event(REGISTERS['USTATUS1'], 0x01, 0x04)
+
+    def bus_resume(self):
+        self.cpu._usb_suspended = False
+        self.cpu.ram[REGISTERS['USTATUS1']] &= ~0x01
+        self.cpu.ram[REGISTERS['OSCM']] &= ~0x18
 
     def sof(self, frame):
         self._enabled(endpoint=False)
@@ -226,7 +238,9 @@ class EP0:
 class SN8F22E80B(SN8):
     """Bootloader-focused family target, not an exact package identification."""
     def __init__(self, flash_file, *, emulate_flash=False, high_clock_divider=None,
-                 usb_ram_initial_byte=None):
+                 usb_ram_initial_byte=None, hypothetical_j95_boot_flash=False):
+        if hypothetical_j95_boot_flash and not emulate_flash:
+            raise ValueError('Hypothetical boot flash requires emulate_flash=True')
         if usb_ram_initial_byte is not None and (
                 not isinstance(usb_ram_initial_byte, int) or not 0 <= usb_ram_initial_byte <= 255):
             raise ValueError('Expected usb_ram_initial_byte 0..255 or None')
@@ -241,6 +255,7 @@ class SN8F22E80B(SN8):
             raise ValueError('E80B requires a raw 32768-byte flash image')
         self.flash = list(unpack('<16384H', data))
         self.emulate_flash = emulate_flash
+        self.hypothetical_j95_boot_flash = hypothetical_j95_boot_flash
         self.flash_operations = []
         self.ram = [None] * 0x600
         # Board inputs are unknown until explicitly driven or declared floating.
@@ -268,6 +283,9 @@ class SN8F22E80B(SN8):
         self.last_instruction_pc = None
         self._irq_context = None
         self._tc1_phase = 0
+        self._t1_phase = 0
+        self._usb_suspended = False
+        self._upid_history = []
         # Undefined RAM/working-register power-on values remain undefined.
         self.ram[:] = [None] * len(self.ram)
         if self.usb_ram_initial_byte is not None:
@@ -386,8 +404,6 @@ class SN8F22E80B(SN8):
 
     def read(self, address):
         self._check_address(address)
-        if address == REGISTERS['UPID']:
-            raise UnsupportedHardware('USB pin state is not implemented')
         if address in GPIO_DATA_PORT:
             value = self._read_gpio(address)
         elif address in (0x90, 0x91):
@@ -414,10 +430,22 @@ class SN8F22E80B(SN8):
         if address == REGISTERS['PECMD']:
             self._flashCommand(value)
             return
-        if address in (REGISTERS['UFRMNO_L'], REGISTERS['UFRMNO_H'], REGISTERS['UPID']):
-            raise UnsupportedHardware('Write to read-only USB frame/pin register')
-        if address == REGISTERS['OSCM'] and value:
-            raise UnsupportedHardware('Clock/power-mode changes are not implemented')
+        if address in (REGISTERS['UFRMNO_L'], REGISTERS['UFRMNO_H']):
+            raise UnsupportedHardware('Write to read-only USB frame register')
+        if address == REGISTERS['UPID']:
+            self.ram[address] = value
+            self._upid_history.append(value)
+            if value in (0x85, 0x02):
+                self._usb_suspended = False
+                self.ram[REGISTERS['USTATUS1']] &= ~0x01
+            return
+        if address == REGISTERS['USTATUS1'] and self._usb_suspended:
+            value |= 0x01
+        if address == REGISTERS['OSCM']:
+            self.ram[address] = value & 0x1f
+            return
+        if address in (REGISTERS['T1M'], REGISTERS['T1C_L'], REGISTERS['T1C_H']):
+            self._t1_phase = 0
         if address == REGISTERS['TC1M']:
             # 8.5.2 and the section 2 bit map define CKS0 at bit 2.
             # The 8.5.3 detailed table erroneously prints "-" in that column.
@@ -453,25 +481,33 @@ class SN8F22E80B(SN8):
         self.ram[address] = value & GPIO_WRITE_MASKS.get(address, masks.get(address, 0xff))
 
     def _flashCommand(self, command):
-        """Apply one documented command atomically to this instance's flash.
+        """Apply an in-memory flash operation; optional boot semantics are hypothetical.
 
         Timing, power loss and code-option protection are not modeled. First/
-        last erase pages are deliberately blocked by SIMULATOR policy, not
-        modeled as a verified hardware restriction.
+        last erase pages are blocked by default by SIMULATOR policy, not
+        modeled as a verified hardware restriction. The explicit hypothetical
+        J95 option assumes ordinary page effects for its observed command pairs.
         """
         if not self.emulate_flash:
             raise UnsupportedHardware(
                 'Flash command %#x blocked; opt-in in-memory flash is disabled' % command)
         if command == 0:
             return  # Documented PECMD clear; no operation to log.
-        if command not in (0x5a, 0xc3):
+        if command not in (0x5a, 0xc3, 0xa5, 0x3c):
             raise UnsupportedHardware('Undocumented flash command %#x' % command)
         address = (self.Y << 8) | self.Z
         if address >= 0x4000:
             raise UnsupportedHardware('Flash address outside physical ROM: %#x' % address)
-        if address < 0x100 or address >= 0x3f00:
+        if command in (0xa5, 0x3c) and not self.hypothetical_j95_boot_flash:
+            raise UnsupportedHardware('Undocumented flash command %#x' % command)
+        if not self.hypothetical_j95_boot_flash and (address < 0x100 or address >= 0x3f00):
             raise FlashPolicyError('Simulator policy reserves first/last flash pages')
-        if command == 0xc3:
+        if self.hypothetical_j95_boot_flash:
+            # Only the J95 helper's selected combinations are modeled. Other
+            # combinations, including A5 at 2300, have unknown semantics.
+            if (address >= 0x3f00) != (command in (0xa5, 0x3c)):
+                raise UnsupportedHardware('Command/address combination not modeled')
+        if command in (0xc3, 0x3c):
             if address & 0xff:
                 raise UnsupportedHardware('Erase requires an aligned 256-word page')
             words = [0xffff] * 256
@@ -517,11 +553,27 @@ class SN8F22E80B(SN8):
                 self.ram[REGISTERS['INTRQ1']] |= 4
             self.ram[REGISTERS['TC1C']] = count
 
+    def _tick_t1(self):
+        """16-bit up timer T1 (T1M/T1C_L/T1C_H) with sticky FT1IRQ on 0xFFFF->0x0000."""
+        mode = self.ram[REGISTERS['T1M']]
+        if not mode & 0x80:
+            return
+        divisor = 128 >> ((mode >> 4) & 7)
+        ticks, self._t1_phase = divmod(self._t1_phase + 1, divisor)
+        for _ in range(ticks):
+            count = ((self.ram[REGISTERS['T1C_H']] << 8) | self.ram[REGISTERS['T1C_L']]) + 1
+            if count >= 0x10000:
+                count = 0
+                self.ram[REGISTERS['INTRQ1']] |= 0x01
+            self.ram[REGISTERS['T1C_L']] = count & 0xff
+            self.ram[REGISTERS['T1C_H']] = (count >> 8) & 0xff
+
     def tic(self):
         self.cycle_count += 1
         # Nominal progress for diagnostics, not a validated chip clock model.
         self.run_time = self.cycle_count / 16000
         self._tick_tc1()
+        self._tick_t1()
 
     def step(self):
         # Dispatch only between whole instructions, never inside a multi-tic
