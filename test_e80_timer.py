@@ -5,6 +5,29 @@ from sn8.simsn8e80 import UnsupportedHardware
 from test_e80 import cpu_for
 
 
+class TC0Test(unittest.TestCase):
+    def test_basic_overflow_and_reload(self):
+        cpu = cpu_for()
+        cpu.write(0xb9, 254)
+        cpu.write(0xba, 10)
+        cpu.write(0xb8, 0xf0)
+        cpu.tic()
+        self.assertEqual(cpu.read(0xb9), 255)
+        cpu.tic()
+        self.assertEqual(cpu.read(0xb9), 10)
+        self.assertEqual(cpu.INTRQ1 & 2, 2)
+        with self.assertRaisesRegex(UnsupportedHardware, 'write-only'):
+            cpu.read(0xba)
+
+    def test_unsupported_modes_fail_without_enabling(self):
+        cpu = cpu_for()
+        cpu.write(0xb8, 0x70)
+        for mode in (0xf1, 0xf8):
+            with self.assertRaises(UnsupportedHardware):
+                cpu.write(0xb8, mode)
+            self.assertEqual(cpu.read(0xb8), 0x70)
+
+
 class TC1Test(unittest.TestCase):
     def test_reset_and_disabled_count(self):
         cpu = cpu_for()
