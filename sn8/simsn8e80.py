@@ -44,7 +44,7 @@ REGISTERS = {
     'P0M': 0xa0, 'P1M': 0xa1, 'P2M': 0xa2, 'P4M': 0xa3, 'P5M': 0xa4,
     'P0': 0xa5, 'P1': 0xa6, 'P2': 0xa7, 'P4': 0xa8, 'P5': 0xa9,
     'P0UR': 0xaa, 'P1UR': 0xab, 'P2UR': 0xac, 'P4UR': 0xad, 'P5UR': 0xae,
-    'T1M': 0xb5, 'T1C_L': 0xb6, 'T1C_H': 0xb7,
+    'T0M': 0xb3, 'T0C': 0xb4, 'T1M': 0xb5, 'T1C_L': 0xb6, 'T1C_H': 0xb7,
     'TC0M': 0xb8, 'TC0C': 0xb9, 'TC0R': 0xba, 'TC0D': 0xbb,
     'TC1M': 0xbc, 'TC1C': 0xbd, 'TC1R': 0xbe, 'TC1D': 0xbf,
     'TC2M': 0xc0, 'TC2C': 0xc1, 'TC2R': 0xc2, 'TC2D': 0xc3,
@@ -240,6 +240,7 @@ class EP0:
 class SN8F22E80B(SN8):
     """Bootloader-focused family target, not an exact package identification."""
     def __init__(self, flash_file, *, emulate_flash=False, high_clock_divider=None,
+                 ignore_pwm_output=False,
                  usb_ram_initial_byte=None, hypothetical_j95_boot_flash=False):
         if hypothetical_j95_boot_flash and not emulate_flash:
             raise ValueError('Hypothetical boot flash requires emulate_flash=True')
@@ -252,6 +253,7 @@ class SN8F22E80B(SN8):
         # Manual 2.5.1: Fcpu = Fhosc / High_Fcpu code option. Its flash
         # encoding is not yet known; never infer it from a timer's desired rate.
         self.high_clock_divider = high_clock_divider
+        self.ignore_pwm_output = ignore_pwm_output
         data = flash_file.read()
         if len(data) != 0x8000:
             raise ValueError('E80B requires a raw 32768-byte flash image')
@@ -288,6 +290,7 @@ class SN8F22E80B(SN8):
         self._tc0_phase = 0
         self._tc2_phase = 0
         self._t1_phase = 0
+        self._t0_phase = 0
         self._usb_suspended = False
         self._upid_history = []
         # Undefined RAM/working-register power-on values remain undefined.
@@ -464,9 +467,13 @@ class SN8F22E80B(SN8):
             return
         if address in (REGISTERS['T1M'], REGISTERS['T1C_L'], REGISTERS['T1C_H']):
             self._t1_phase = 0
+        if address in (REGISTERS['T0M'], REGISTERS['T0C']):
+            self._t0_phase = 0
+            if address == REGISTERS['T0M']:
+                value &= 0xf0
         if address == REGISTERS['TC0M']:
             if value & 0x80:
-                if value & 1:
+                if value & 1 and not self.ignore_pwm_output:
                     raise UnsupportedHardware('TC0 PWM output is not implemented')
                 if value & 8:
                     raise UnsupportedHardware('TC0 clock source with CKS1 is not implemented')
@@ -478,7 +485,7 @@ class SN8F22E80B(SN8):
         if address == REGISTERS['TC2M']:
             value &= 0xf7
             if value & 0x80:
-                if value & 1:
+                if value & 1 and not self.ignore_pwm_output:
                     raise UnsupportedHardware('TC2 PWM output is not implemented')
                 if value & 4 and self.high_clock_divider is None:
                     raise UnsupportedHardware('TC2 Fhosc clock requires an explicit high_clock_divider')
@@ -490,7 +497,7 @@ class SN8F22E80B(SN8):
             # The 8.5.3 detailed table erroneously prints "-" in that column.
             value &= 0xf7
             if value & 0x80:
-                if value & 1:
+                if value & 1 and not self.ignore_pwm_output:
                     raise UnsupportedHardware('TC1 PWM output is not implemented')
                 if value & 4 and self.high_clock_divider is None:
                     raise UnsupportedHardware(
@@ -622,6 +629,19 @@ class SN8F22E80B(SN8):
                 self.ram[REGISTERS['INTRQ1']] |= 8
             self.ram[REGISTERS['TC2C']] = count
 
+    def _tick_t0(self):
+        """Manual 8.2: Fcpu/256..2, 8-bit counter and sticky overflow IRQ."""
+        mode = self.ram[REGISTERS['T0M']]
+        if not mode & 0x80:
+            return
+        divisor = 256 >> ((mode >> 4) & 7)
+        ticks, self._t0_phase = divmod(self._t0_phase + 1, divisor)
+        if ticks:
+            count = self.ram[REGISTERS['T0C']] + ticks
+            if count >= 256:
+                self.ram[REGISTERS['INTRQ0']] |= 0x80
+            self.ram[REGISTERS['T0C']] = count & 0xff
+
     def _tick_t1(self):
         """16-bit up timer T1 (T1M/T1C_L/T1C_H) with sticky FT1IRQ on 0xFFFF->0x0000."""
         mode = self.ram[REGISTERS['T1M']]
@@ -644,6 +664,7 @@ class SN8F22E80B(SN8):
         self._tick_tc0()
         self._tick_tc1()
         self._tick_tc2()
+        self._tick_t0()
         self._tick_t1()
 
     def step(self):

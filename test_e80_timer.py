@@ -5,7 +5,32 @@ from sn8.simsn8e80 import UnsupportedHardware
 from test_e80 import cpu_for
 
 
+class T0Test(unittest.TestCase):
+    def test_prescalers_and_overflow(self):
+        for rate in range(8):
+            with self.subTest(rate=rate):
+                cpu = cpu_for()
+                cpu.write(0xb4, 255)
+                cpu.write(0xb3, 0x80 | rate << 4)
+                for _ in range((256 >> rate) - 1):
+                    cpu.tic()
+                self.assertEqual(cpu.read(0xb4), 255)
+                cpu.tic()
+                self.assertEqual(cpu.read(0xb4), 0)
+                self.assertEqual(cpu.INTRQ0 & 0x80, 0x80)
+
+
 class TC2Test(unittest.TestCase):
+    def test_explicit_ignore_pwm_for_all_three_timers(self):
+        cpu = cpu_for()
+        cpu.ignore_pwm_output = True
+        for mode, counter in ((0xb8, 0xb9), (0xbc, 0xbd), (0xc0, 0xc1)):
+            cpu.write(mode, 0xf1)
+            cpu.tic()
+            self.assertGreater(cpu.read(counter), 0)
+        cpu.reset()
+        self.assertTrue(cpu.ignore_pwm_output)
+
     def test_reload_and_irq(self):
         cpu = cpu_for()
         cpu.write(0xc1, 254)

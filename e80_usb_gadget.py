@@ -49,13 +49,16 @@ class LoaderSession:
     """One private flash instance; transport faults latch until reconnect."""
 
     def __init__(self, flash, *, emulate_flash=False, gpio_inputs=(), boot_mode='loader',
-                 high_clock_divider=None, usb_ram_initial_byte=None):
+                 high_clock_divider=None, usb_ram_initial_byte=None, ignore_pwm_output=False):
         if boot_mode not in ('loader', 'normal'):
             raise ValueError('Expected boot_mode loader or normal')
         self.boot_mode = boot_mode
         if high_clock_divider is not None and high_clock_divider not in (1, 2, 4, 8):
             raise ValueError('Expected high_clock_divider 1, 2, 4, 8 or None')
         self.high_clock_divider = high_clock_divider
+        self.ignore_pwm_output = ignore_pwm_output
+        if ignore_pwm_output:
+            LOG.warning('PWM output and pin effects are ignored; timer behavior is approximate')
         if usb_ram_initial_byte is not None and (
                 not isinstance(usb_ram_initial_byte, int) or not 0 <= usb_ram_initial_byte <= 255):
             raise ValueError('Expected usb_ram_initial_byte 0..255 or None')
@@ -107,6 +110,7 @@ class LoaderSession:
         self.cpu = SN8F22E80B(BytesIO(pack('<16384H', *self.flash)),
                              emulate_flash=self.emulate_flash,
                              high_clock_divider=self.high_clock_divider,
+                             ignore_pwm_output=self.ignore_pwm_output,
                              usb_ram_initial_byte=self.usb_ram_initial_byte)
         self._apply_initial_inputs()
         LOG.info('Normal boot from reset vector; ROM 0100 marker %04x left unchanged',
@@ -134,6 +138,7 @@ class LoaderSession:
         self.cpu = SN8F22E80B(BytesIO(pack('<16384H', *self.flash)),
                              emulate_flash=self.emulate_flash,
                              high_clock_divider=self.high_clock_divider,
+                             ignore_pwm_output=self.ignore_pwm_output,
                              usb_ram_initial_byte=self.usb_ram_initial_byte)
         self.cpu._gpio_inputs = board_inputs
 
@@ -266,6 +271,7 @@ class LoaderSession:
         self.cpu, _ = boot(self.flash, 0x26, emulate_flash=self.emulate_flash,
                            usb_ram_initial_byte=self.usb_ram_initial_byte)
         self.cpu.high_clock_divider = self.high_clock_divider
+        self.cpu.ignore_pwm_output = self.ignore_pwm_output
         if board_inputs is not None:
             self.cpu._gpio_inputs = board_inputs
         else:
@@ -575,6 +581,8 @@ def main():
                         help='Explicit High_Fcpu=Fhosc/N assumption; required for Fhosc timers')
     parser.add_argument('--usb-ram-initial-byte', type=parse_usb_ram_initial_byte, metavar='0x00',
                         help='Explicit USB SRAM power-on byte (default: unknown); not a hardware reset value')
+    parser.add_argument('--ignore-pwm-output', action='store_true',
+                        help='Experimental: run PWM timers without modeling output pins or their effects')
     parser.add_argument('--gpio-input', action='append', type=parse_gpio_input, default=[],
                         metavar='P0.0=1',
                         help='Explicit static external GPIO drive (repeatable; unverified board assumption)')
@@ -590,7 +598,8 @@ def main():
         session = LoaderSession(load(args.dump), emulate_flash=args.emulate_flash,
                                 gpio_inputs=args.gpio_input, boot_mode=args.boot_mode,
                                 high_clock_divider=args.high_clock_divider,
-                                usb_ram_initial_byte=args.usb_ram_initial_byte)
+                                usb_ram_initial_byte=args.usb_ram_initial_byte,
+                                ignore_pwm_output=args.ignore_pwm_output)
     except ValueError as exc:
         parser.error(str(exc))
     if args.boot_mode == 'normal':
