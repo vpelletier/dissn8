@@ -354,8 +354,21 @@ class SN8F22E80B(SN8):
         mask &= valid
         output = self.ram[mode]
         external, driven, floating = self._gpio_inputs[port]
-        if mask & output & driven & (external ^ self.ram[data]):
-            raise UnsupportedHardware('GPIO P%i output contention is not modeled' % port)
+        contention = mask & output & driven & (external ^ self.ram[data])
+        if contention:
+            pins = ", ".join(
+                f"P{port}.{bit}"
+                for bit in range(8)
+                if contention & (1 << bit)
+            )
+            raise UnsupportedHardware(
+                f"GPIO output contention on {pins} at PC {self.pc:#06x}; "
+                f"contention={contention:#04x}, "
+                f"direction={output:#04x}, "
+                f"latch={self.ram[data]:#04x}, "
+                f"external={external:#04x}, "
+                f"driven={driven:#04x}"
+            )
         inputs = mask & ~output
         known = driven | (floating & self.ram[pull])
         unknown = inputs & ~known
