@@ -47,6 +47,7 @@ REGISTERS = {
     'T1M': 0xb5, 'T1C_L': 0xb6, 'T1C_H': 0xb7,
     'TC0M': 0xb8, 'TC0C': 0xb9, 'TC0R': 0xba, 'TC0D': 0xbb,
     'TC1M': 0xbc, 'TC1C': 0xbd, 'TC1R': 0xbe, 'TC1D': 0xbf,
+    'TC2M': 0xc0, 'TC2C': 0xc1, 'TC2R': 0xc2, 'TC2D': 0xc3,
     'PECMD': 0xaf, 'UDA': 0xcc, 'USTATUS': 0xcd, 'USTATUS1': 0xce,
     'USB_INT_EN': 0xcf, 'EP_ACK': 0xd0, 'EP_NAK': 0xd1,
     'UCFG': 0xd2, 'UEPDIR': 0xd3, 'UEPISO': 0xd4,
@@ -285,6 +286,7 @@ class SN8F22E80B(SN8):
         self._irq_context = None
         self._tc1_phase = 0
         self._tc0_phase = 0
+        self._tc2_phase = 0
         self._t1_phase = 0
         self._usb_suspended = False
         self._upid_history = []
@@ -423,7 +425,8 @@ class SN8F22E80B(SN8):
             value = self._read_gpio(address)
         elif address in (0x90, 0x91):
             value = self.read(self._indirect(address))
-        elif address in (REGISTERS['PECMD'], REGISTERS['WDTR'], REGISTERS['TC0R'], REGISTERS['TC1R']):
+        elif address in (REGISTERS['PECMD'], REGISTERS['WDTR'], REGISTERS['TC0R'],
+                         REGISTERS['TC1R'], REGISTERS['TC2R']):
             raise UnsupportedHardware('Read from write-only register %#x' % address)
         else:
             value = self.ram[address]
@@ -472,6 +475,16 @@ class SN8F22E80B(SN8):
             self._tc0_phase = 0
         if address == REGISTERS['TC0C']:
             self._tc0_phase = 0
+        if address == REGISTERS['TC2M']:
+            value &= 0xf7
+            if value & 0x80:
+                if value & 1:
+                    raise UnsupportedHardware('TC2 PWM output is not implemented')
+                if value & 4 and self.high_clock_divider is None:
+                    raise UnsupportedHardware('TC2 Fhosc clock requires an explicit high_clock_divider')
+            self._tc2_phase = 0
+        if address == REGISTERS['TC2C']:
+            self._tc2_phase = 0
         if address == REGISTERS['TC1M']:
             # 8.5.2 and the section 2 bit map define CKS0 at bit 2.
             # The 8.5.3 detailed table erroneously prints "-" in that column.
@@ -594,6 +607,21 @@ class SN8F22E80B(SN8):
                 self.ram[REGISTERS['INTRQ1']] |= 4
             self.ram[REGISTERS['TC1C']] = count
 
+    def _tick_tc2(self):
+        """Basic TC2 up-counter; PWM output and clock-edge timing are unmodeled."""
+        mode = self.ram[REGISTERS['TC2M']]
+        if not mode & 0x80:
+            return
+        clocks = self.high_clock_divider if mode & 4 else 1
+        divisor = 128 >> ((mode >> 4) & 7)
+        ticks, self._tc2_phase = divmod(self._tc2_phase + clocks, divisor)
+        for _ in range(ticks):
+            count = self.ram[REGISTERS['TC2C']] + 1
+            if count == 256:
+                count = self.ram[REGISTERS['TC2R']]
+                self.ram[REGISTERS['INTRQ1']] |= 8
+            self.ram[REGISTERS['TC2C']] = count
+
     def _tick_t1(self):
         """16-bit up timer T1 (T1M/T1C_L/T1C_H) with sticky FT1IRQ on 0xFFFF->0x0000."""
         mode = self.ram[REGISTERS['T1M']]
@@ -615,6 +643,7 @@ class SN8F22E80B(SN8):
         self.run_time = self.cycle_count / 16000
         self._tick_tc0()
         self._tick_tc1()
+        self._tick_tc2()
         self._tick_t1()
 
     def step(self):

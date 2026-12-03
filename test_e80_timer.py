@@ -5,6 +5,29 @@ from sn8.simsn8e80 import UnsupportedHardware
 from test_e80 import cpu_for
 
 
+class TC2Test(unittest.TestCase):
+    def test_reload_and_irq(self):
+        cpu = cpu_for()
+        cpu.write(0xc1, 254)
+        cpu.write(0xc2, 42)
+        cpu.write(0xc0, 0xf0)
+        cpu.tic()
+        self.assertEqual(cpu.read(0xc1), 255)
+        cpu.tic()
+        self.assertEqual(cpu.read(0xc1), 42)
+        self.assertEqual(cpu.INTRQ1 & 8, 8)
+        with self.assertRaisesRegex(UnsupportedHardware, 'write-only'):
+            cpu.read(0xc2)
+
+    def test_pwm_and_high_clock_guard(self):
+        cpu = cpu_for()
+        cpu.write(0xc0, 0x70)
+        for mode in (0xf1, 0xf4):
+            with self.assertRaises(UnsupportedHardware):
+                cpu.write(0xc0, mode)
+            self.assertEqual(cpu.read(0xc0), 0x70)
+
+
 class TC0Test(unittest.TestCase):
     def test_basic_overflow_and_reload(self):
         cpu = cpu_for()
