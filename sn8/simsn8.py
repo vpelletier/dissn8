@@ -1031,6 +1031,12 @@ class SN8:
             self._volatile_dict,
         )
         assert not volatile_and_masked_set, volatile_and_masked_set
+        self._initInstructions()
+        # Power-on reset
+        self.reset(RESET_SOURCE_LOW_VOLTAGE)
+
+    def _initInstructions(self):
+        """Instruction machinery shared by chip-specific peripheral models."""
         self._read_watcher_dict = {}
         self._write_watcher_dict = {}
         self.breakpoint_set = set()
@@ -1103,11 +1109,9 @@ class SN8:
         }
         self._stkp_underflow = False
         # Step & tic optimisations (avoid going through __get__ and read)
-        self._oscm_addr = addr('OSCM')
+        self._oscm_addr = self.addressOf('OSCM')
         self._fgie_addr = self.__class__.FGIE.address
         self._fgie_mask = (1 << self.__class__.FGIE.bit)
-        # Power-on reset
-        self.reset(RESET_SOURCE_LOW_VOLTAGE)
 
     def addressOf(self, name):
         return getattr(self.__class__, name).address

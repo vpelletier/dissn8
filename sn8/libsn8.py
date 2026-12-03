@@ -56,6 +56,9 @@ def parseConfig(config_file_list):
         chip_config.read_file(chip_file)
     chip = {
         'rom': {},
+        'callee': {},
+        'comment': {},
+        'code-option': {},
     }
     ram_range_symbol_list = []
     for section_name in chip_config.sections():
@@ -311,3 +314,35 @@ opcode_dict = {
     0x80: (0x3fff, ROM_SPACE, None, JUMPI, 'JMP',    Address, NoOperand),
     0xc0: (0x3fff, ROM_SPACE, None, CALLI, 'CALL',   Address, NoOperand),
 }
+
+e80b_opcode_dict = opcode_dict.copy()
+e80b_opcode_dict.pop(0x2c)  # XCH does not exist on SN8F22E80B.
+e80b_opcode_dict.update({
+    0x01: (0x00ff, RAM_SPACE, 'r ', NEXTI, 'TS0M',   Address,   NoOperand),
+    0x04: (0x00ff, RAM_SPACE, 'r ', NEXTI, 'COM',    Address,   NoOperand),
+    0x05: (0x00ff, RAM_SPACE, 'rw', NEXTI, 'COMM',   Address,   NoOperand),
+    0x0c: (0x0000, NUL_SPACE, None, NEXTI, 'DAA',    NoOperand, NoOperand),
+    0x2f: (0x00ff, ZRO_SPACE, ' w', NEXTI, 'B0MOV',  Address,   'A'),
+    0x30: (0x00ff, IMM_SPACE, None, NEXTI, 'B0MOV',  'L',       Immediate),
+    0x31: (0x00ff, IMM_SPACE, None, NEXTI, 'B0MOV',  'H',       Immediate),
+    0x35: (0x00ff, IMM_SPACE, None, NEXTI, 'B0MOV',  'X',       Immediate),
+    0x38: (0x00ff, RAM_SPACE, 'r ', NEXTI, 'MUL',    'A',       Address),
+    0x39: (0x00ff, RAM_SPACE, 'r ', NEXTI, 'INC',    Address,   NoOperand),
+    0x3a: (0x00ff, RAM_SPACE, 'rw', NEXTI, 'INCM',   Address,   NoOperand),
+    0x3b: (0x00ff, RAM_SPACE, 'r ', NEXTI, 'DEC',    Address,   NoOperand),
+    0x3c: (0x0000, NUL_SPACE, None, NEXTI, 'CALLHL', NoOperand, NoOperand),
+    0x3d: (0x0000, NUL_SPACE, None, NEXTI, 'CALLYZ', NoOperand, NoOperand),
+    0x3e: (0x00ff, RAM_SPACE, 'rw', NEXTI, 'DECM',   Address,   NoOperand),
+    0x3f: (0x00ff, IMM_SPACE, None, NONXT, 'RETLW',  Immediate, NoOperand),
+})
+
+ISA_OPCODE_DICTS = {
+    'sn8f2288': opcode_dict,
+    'e80b': e80b_opcode_dict,
+}
+
+def get_opcode_dict(isa='sn8f2288'):
+    try:
+        return ISA_OPCODE_DICTS[isa]
+    except KeyError:
+        raise ValueError('Unknown SN8 ISA: %r' % (isa, )) from None

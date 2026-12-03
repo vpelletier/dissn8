@@ -25,6 +25,7 @@ from .libsn8 import (
     NONXT, NEXTI, BRNCH, JUMPI,
     NoOperand,
     opcode_dict,
+    get_opcode_dict,
     parseConfig,
 )
 
@@ -38,6 +39,8 @@ ram_symbol_usage_dict = defaultdict(list)
 function_dict = {}
 line_ownership_dict = {}
 jump_dict = {}
+active_opcode_dict = opcode_dict
+pcl_jump_table_opcodes = (0x03ce, 0x13ce)
 
 def asPrintable(value):
     if 0x20 <= value < 0x7f:
@@ -77,14 +80,20 @@ def disassemble(address, instruction, function):
             opcode,
             left_operand,
             right_operand,
-        ) = opcode_dict[opcode_key]
+        ) = active_opcode_dict[opcode_key]
     except KeyError:
-        NEXTI(
+        NONXT(
             entry_stack, jumper_dict, caller_dict, rom_symbol_dict, function_dict,
             address, None, None,
         )
         return 'DW\t0x%04x\t; ILLEGAL OPCODE' % (instruction, )
     if opspace == NUL_SPACE:
+        if instruction & 0xff:
+            NONXT(
+                entry_stack, jumper_dict, caller_dict, rom_symbol_dict, function_dict,
+                address, None, None,
+            )
+            return 'DW\t0x%04x\t; NONCANONICAL OPCODE' % (instruction, )
         jump_action(
             entry_stack, jumper_dict, caller_dict, rom_symbol_dict, function_dict,
             address, None, function,
@@ -189,23 +198,20 @@ def walker(rom):
                     line_ownership_dict[address],
                     function,
                 ),
+                file=sys.stderr,
             )
             function = line_owner
-        if instruction in (
-                    0x03ce, # B0ADD PCL, A
-                    0x13ce, # ADD   PCL, A
-                ):
+        if instruction in pcl_jump_table_opcodes:
             # A jump table follows.
-            # XXX: assumes jump tables are only composed of JMP (0x8000),
-            # CALL (0xc000) and NOP (0x0000). Jump table is supposed to end
-            # at the first unexpected instruction, meaning that the code
-            # after the last entry will not be jumped to as part of the
-            # table.
+            # Supports JMP (0x8000), CALL (0xc000), NOP (0x0000), RET (0x0e00),
+            # and RETLW (0x3f00) when present in the active ISA.
             target_list = []
+            allow_retlw = 0x3f in active_opcode_dict
             for a_value, sub_address in enumerate(itertools.count(address + 1)):
                 if sub_address in rom and (
                     rom[sub_address] & 0x8000 or
-                    rom[sub_address] == 0x0000
+                    rom[sub_address] in (0x0000, 0x0e00) or
+                    (allow_retlw and (rom[sub_address] & 0xff00) == 0x3f00)
                 ):
                     target_list.append((
                         sub_address,
@@ -216,8 +222,8 @@ def walker(rom):
                         entry_stack.append((sub_address, function))
                 else:
                     break
-            assert target_list
-            jump_dict[address] = tuple(target_list)
+            if target_list:
+                jump_dict[address] = tuple(target_list)
         disassembled[address] = disassemble(address, instruction, function)
     # Convert any disassembled word into a data word.
     # Agglutinate non-disassembled portions to know their length.
@@ -261,7 +267,9 @@ def tabstop(prefix, position, suffix, tabwidth=8):
 COMMENT_POSITION = 5 # 5th tab
 
 def getFunctionNameAndOffset(address):
-    function_name = line_ownership_dict[address]
+    function_name = line_ownership_dict.get(address)
+    if function_name is None:
+        return '0x%04x' % address
     return '%s%#+x' % (function_name, address - function_dict[function_name])
 
 def main():
@@ -293,10 +301,34 @@ def main():
             '(default).')
     args = parser.parse_args()
     write = args.output.write
+    ram_range_symbol_list.clear()
+    rom_symbol_dict.clear()
+    entry_stack.clear()
+    caller_dict.clear()
+    jumper_dict.clear()
+    ram_symbol_usage_dict.clear()
+    function_dict.clear()
+    line_ownership_dict.clear()
+    jump_dict.clear()
+
     chip = parseConfig(args.chip)
+    for cfg in args.chip:
+        if cfg is not sys.stdin:
+            cfg.close()
+    global active_opcode_dict, pcl_jump_table_opcodes
+    active_opcode_dict = get_opcode_dict(chip['chip'].get('isa', 'sn8f2288'))
+    pcl_address = 0xce
+    for addr_str, sym_name in chip.get('ram-reserved', {}).items():
+        if sym_name == 'PCL' and '.' not in addr_str:
+            pcl_address = int(addr_str, 0)
+            break
+    pcl_jump_table_opcodes = (0x0300 | pcl_address, 0x1300 | pcl_address)
     ram_range_symbol_list.extend(chip['ram'])
     rom_symbol_dict.update(chip['rom'])
     rom_reserved_set = chip['chip']['rom_reserved']
+    code_option_address_set = {
+        address for address, _, _ in chip['code-option'].values()
+    }
     # Note: only look for duplicate ram symbols, not rom.
     flat_ram_symbol_dict = defaultdict(lambda: ([], defaultdict(list)))
     reverse_dict = {}
@@ -352,20 +384,24 @@ def main():
             pass
     else:
         input = open(args.input, 'rb')
-    read = input.read
-    if args.skip_header:
-        read(88)
-    rom = {}
-    for address in range(
-        chip['chip']['rom_start'],
-        chip['chip']['rom_stop'] + 1,
-    ):
-        instruction = read(2)
-        if len(instruction) != 2:
-            break
-        rom[address], = unpack('<H', instruction)
-    if read(1):
-        print('Ignoring data past end of ROM')
+    try:
+        read = input.read
+        if args.skip_header:
+            read(88)
+        rom = {}
+        for address in range(
+            chip['chip']['rom_start'],
+            chip['chip']['rom_stop'] + 1,
+        ):
+            instruction = read(2)
+            if len(instruction) != 2:
+                break
+            rom[address], = unpack('<H', instruction)
+        if read(1):
+            print('Ignoring data past end of ROM')
+    finally:
+        if args.input != '-':
+            input.close()
     write('//{{SONIX_CODE_OPTION\n')
     for option_name, (address, mask, value_names) in chip['code-option'].items():
         if mask:
@@ -387,12 +423,12 @@ def main():
     ram_reserved_name_set = set(chip.get('ram-reserved', {}).values())
     for address, (flat_name_list, flat_bit_dict) in sorted(flat_ram_symbol_dict.items()):
         for name in flat_name_list:
-            if name in ram_reserved_name_set:
+            if name is None or name in ram_reserved_name_set:
                 continue
             write('%s\tEQU\t0x%02x\n' % (name, address))
         for bit_number, bit_name_list in sorted(flat_bit_dict.items()):
             for bit_name in bit_name_list:
-                if bit_name in ram_reserved_name_set:
+                if bit_name is None or bit_name in ram_reserved_name_set:
                     continue
                 write('%s\tEQU\t0x%02x.%i\n' % (bit_name, address, bit_number))
     if ram_symbol_usage_dict:
@@ -512,8 +548,9 @@ def main():
         dot_write = lambda: None
     for key in sorted(disassembled_dict):
         disassembled = disassembled_dict[key]
+        is_synthesized_code_option = key in code_option_address_set
         if key != next_key:
-            if key in rom_reserved_set:
+            if is_synthesized_code_option:
                 write(';')
             write('ORG 0x%04x\n' % key)
         if not key & 0xf:
@@ -536,7 +573,7 @@ def main():
         else:
             assert key not in caller_dict, key
             assert key not in jumper_dict, key
-        line = (';' if key in rom_reserved_set else '') + '\t' + disassembled
+        line = (';' if is_synthesized_code_option else '') + '\t' + disassembled
         if key in comment_dict:
             line = tabstop(line, COMMENT_POSITION, '; ' + comment_dict[key])
         write(line + '\n')
@@ -567,6 +604,8 @@ def main():
             )
             write('\tJMP\t' + rom_symbol_dict[address] + '\n')
     write('ENDP\n')
+    if args.output is not sys.stdout:
+        args.output.close()
 
 if __name__ == '__main__':
     main()

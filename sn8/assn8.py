@@ -31,6 +31,7 @@ from ply.yacc import yacc
 from ply.lex import lex
 from .libsn8 import (
     opcode_dict,
+    get_opcode_dict,
     BitAddress, Address, Immediate, NoOperand,
     ZRO_SPACE, RAM_SPACE, ROM_SPACE,
     parseConfig,
@@ -190,10 +191,9 @@ class Assembler:
         return token
 
     # XXX: accept non-ascii identifiers ?
-    @staticmethod
-    def t_IDENTIFIER(token):
+    def t_IDENTIFIER(self, token):
         '''[a-zA-Z_@][a-zA-Z_0-9@]*'''
-        if token.value in INSTRUCTION_DICT:
+        if token.value in self.instruction_dict:
             token.type = INSTRUCTION_TOKEN
         elif token.value in TOKEN_WORD_LIST:
             token.type = token.value
@@ -286,6 +286,12 @@ class Assembler:
         # Sanity check
         if chip['chip']['name'].lower() != production[2].lower():
             raise ValueError('Inconsistent chip config file: %r' % config.name)
+        isa = chip['chip'].get('isa', 'sn8f2288')
+        self.opcode_dict = get_opcode_dict(isa)
+        instruction_dict = defaultdict(list)
+        for opcode, (_, _, _, _, instruction, _, _) in self.opcode_dict.items():
+            instruction_dict[instruction].append(opcode)
+        self.instruction_dict = dict(instruction_dict)
         for address, mask, value_names in chip['code-option'].values():
             if mask == 0:
                 self.rom[address] = value_names # Actually a single value
@@ -342,15 +348,16 @@ class Assembler:
         '''
         address, mask, value_names = self.chip['code-option'][production[2]]
         assert mask
-        if self.rom[address] & mask:
+        current = self.rom.get(address, 0)
+        if current & mask:
             raise ValueError('Duplicate code option declaration')
         shift = 0
         while mask & 1 == 0:
             shift += 1
             mask >>= 1
-        self.rom[address] |= {
+        self.rom[address] = current | ({
             y: x for x, y in value_names.items()
-        }[production[3]] << shift
+        }[production[3]] << shift)
 
     def _findFile(self, include_filename):
         if self.include is None:
@@ -670,6 +677,8 @@ class Assembler:
             'A': 'A', # Magic identifier for instruction matching
         }
         self.chip = None
+        self.opcode_dict = opcode_dict
+        self.instruction_dict = INSTRUCTION_DICT
         self.rom = {}
         self._parse(source_file)
 
@@ -801,8 +810,10 @@ class Assembler:
     def write(self, value):
         if not 0 <= value <= 0xffff:
             raise ValueError('Value out of bounds: %x' % value)
-        if not 0 <= self.address <= 0x3fff:
-            raise ValueError('Address out of bounds: %x' % value)
+        rom_start = self.chip['chip']['rom_start'] if self.chip else 0
+        rom_stop = self.chip['chip']['rom_stop'] if self.chip else 0x3fff
+        if not rom_start <= self.address <= rom_stop:
+            raise ValueError('Address out of bounds: %x' % self.address)
         if self.address in self.rom:
             raise ValueError('Redefining program address %x' % self.address)
         self.rom[self.address] = value
@@ -815,7 +826,7 @@ class Assembler:
 
     def writeInstruction(self, lineno, name, left=NO_OPERAND, right=NO_OPERAND):
         try:
-            opcode_list = INSTRUCTION_DICT[name]
+            opcode_list = self.instruction_dict[name]
         except KeyError:
             raise NameError('%s: %i: No such instruction: %r' % (
                 self.filename,
@@ -823,7 +834,7 @@ class Assembler:
                 name,
             )) from None
         for opcode in opcode_list:
-            mask, space, _, _, _, left_type, right_type = opcode_dict[opcode]
+            mask, space, _, _, _, left_type, right_type = self.opcode_dict[opcode]
             if space is ROM_SPACE and isinstance(left, NameError):
                 # Note: JUMP & CALL only accept one argument, ignore "right".
                 # Mask sanity check
@@ -891,18 +902,21 @@ def assemble(source, include=None, debug=False):
     """
     source_file = StringIO(source)
     source_file.name = 'noname.asm'
-    getRomWord = Assembler(
+    assembler = Assembler(
         source_file=source_file,
         debug=debug,
         include=include,
-    ).rom.get
+    )
+    rom_start = assembler.chip['chip']['rom_start'] if assembler.chip else 0
+    rom_stop = assembler.chip['chip']['rom_stop'] + 1 if assembler.chip else 0x3000
+    getRomWord = assembler.rom.get
     return b''.join(
         pack('<H', getRomWord(x, 0))
-        for x in range(0x3000)
+        for x in range(rom_start, rom_stop)
     )
 
 def main():
-    parser = argparse.ArgumentParser(description='SN8F2288 assembler')
+    parser = argparse.ArgumentParser(description='SN8 assembler')
     parser.add_argument(
         '-o',
         '--output',
@@ -936,9 +950,11 @@ def main():
             debug=args.debug,
             include=sum(args.include, []),
         )
+    rom_start = assembler.chip['chip']['rom_start'] if assembler.chip else 0
+    rom_stop = assembler.chip['chip']['rom_stop'] + 1 if assembler.chip else 0x3000
     with args.output as outfile:
         write = outfile.write
-        for address in range(0x3000):
+        for address in range(rom_start, rom_stop):
             write(pack('<H', assembler.rom.get(address, 0)))
 
 if __name__ == '__main__':
